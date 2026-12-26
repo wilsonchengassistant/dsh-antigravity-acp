@@ -1,0 +1,696 @@
+/**
+ * 多账号管理器（门面层）：
+ * - 系统账号（原生 `~/.gemini` 与系统钥匙串，完全不碰凭据）；
+ * - 隔离账号（官方 `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）；
+ * - 登录/RT 导入共享单一 `ActiveAuthOp` 事务与 `.dsh-isolation-unverified` fail-closed 隔离自证。
+ */
+import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { redactSensitiveText } from '../runtime/redact.js';
+import { abortAuthOp, cleanupStagingDirs, prepareLoginTarget, removePathQuietly, replaceAccountDir, settleAuthOpBounded, } from './auth-tx.js';
+import { clearIsolationUnverified, ensureAccountSubdirs, hasIsolatedStoreFile, hasUpdatedIsolatedStoreFile, hasVerifiedIsolatedSignIn, markIsolationUnverified, snapshotIsolatedStoreFiles, writeRefreshTokenSeed, } from './isolation.js';
+import { accountsFilePath } from './paths.js';
+import { extractRefreshTokenInput } from './rt-parser.js';
+import { loadAccountsFile, saveAccountsFile } from './store.js';
+import { SYSTEM_ACCOUNT_ALIAS, SYSTEM_ACCOUNT_ID, } from './types.js';
+export { extractRefreshTokenInput };
+const AUTH_TERMINAL_RESET_MS = 15_000;
+const SYSTEM_PROBE_CACHE_MS = 60_000;
+const SYSTEM_PROBE_ERROR_CACHE_MS = 5_000;
+const CANCEL_SETTLE_WAIT_MS = 150;
+export class AccountsManager {
+    file;
+    auth = { phase: 'idle' };
+    activeOp;
+    authReset;
+    disposed = false;
+    systemProbeState = 'unknown';
+    systemEmail;
+    systemCheckedAt = 0;
+    systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS;
+    systemProbeInflight;
+    lastDiskSig;
+    revisions = new Map();
+    knownIds = new Set();
+    changeListeners = new Set();
+    baseDir;
+    homeDir;
+    now;
+    randomId;
+    authDriver;
+    openBrowser;
+    loginTimeoutMs;
+    beforeReplaceOrRemoveAccountDir;
+    onChange;
+    log;
+    constructor(options) {
+        this.baseDir = options.baseDir;
+        this.homeDir = options.homeDir ?? homedir();
+        this.now = options.now ?? Date.now;
+        this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`);
+        this.authDriver = options.authDriver;
+        this.openBrowser = options.openBrowser;
+        this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000;
+        this.beforeReplaceOrRemoveAccountDir = options.beforeReplaceOrRemoveAccountDir;
+        this.onChange = options.onChange;
+        this.log = options.log;
+        this.file = loadAccountsFile(this.baseDir);
+        this.lastDiskSig = this.readDiskSig();
+        for (const row of this.file.accounts)
+            this.knownIds.add(row.id);
+        cleanupStagingDirs(this.baseDir, this.log);
+    }
+    /** 订阅账号激活、删除或重登事件（返回退订函数），供额度缓存等联动失效。 */
+    subscribe(listener) {
+        this.changeListeners.add(listener);
+        return () => {
+            this.changeListeners.delete(listener);
+        };
+    }
+    /**
+     * 异步探测系统账号是否已通过本机官方 `agy` 登录（带 TTL 缓存与并发去重）。
+     * - 探测明确回报未登录时立即失效旧状态与邮箱（即使磁盘仍残留过期 token 文件）；
+     * - 探测遇到网络/代理抖动或超时等瞬时错误时保留既有状态，避免已登录的系统钥匙串账号
+     *   退化为文件探测并误报 `ready: false`，同时改用短冷却以便故障恢复后尽快重探。
+     */
+    async refreshSystemReady(force = false) {
+        if (!this.authDriver) {
+            const filePresent = hasIsolatedStoreFile(this.homeDir);
+            this.systemProbeState = 'unknown';
+            if (!filePresent)
+                this.systemEmail = undefined;
+            return filePresent;
+        }
+        if (!force && this.systemCheckedAt > 0 && this.now() - this.systemCheckedAt < this.systemProbeCacheMs) {
+            return this.isSystemReady();
+        }
+        if (this.systemProbeInflight)
+            return this.systemProbeInflight;
+        const probe = (async () => {
+            let cacheMs = SYSTEM_PROBE_CACHE_MS;
+            try {
+                const outcome = await this.authDriver.probeAccountStatus({});
+                if (outcome.signedIn) {
+                    this.systemProbeState = 'signed-in';
+                    if (outcome.email)
+                        this.systemEmail = outcome.email;
+                }
+                else if (!outcome.error) {
+                    this.systemProbeState = 'signed-out';
+                    this.systemEmail = undefined;
+                }
+                else {
+                    cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS;
+                    this.log?.warn?.(`antigravity-acp: 系统账号登录态探测出错，保留既有状态：${outcome.error}`);
+                }
+            }
+            catch (error) {
+                cacheMs = SYSTEM_PROBE_ERROR_CACHE_MS;
+                this.log?.warn?.('antigravity-acp: 系统账号登录态探测失败', error);
+            }
+            finally {
+                this.systemCheckedAt = this.now();
+                this.systemProbeCacheMs = cacheMs;
+            }
+            return this.isSystemReady();
+        })();
+        this.systemProbeInflight = probe;
+        try {
+            return await probe;
+        }
+        finally {
+            if (this.systemProbeInflight === probe)
+                this.systemProbeInflight = undefined;
+        }
+    }
+    /**
+     * 由其他官方在线通道（例如实时 `agy usage --json` 成功）反向确认系统账号已登录。
+     * 若尚未拿到邮箱则不拉长探测缓存，以便后续 `listAccounts()` 补齐邮箱。
+     */
+    markSystemSignedIn() {
+        if (this.systemProbeState !== 'signed-in') {
+            this.systemProbeState = 'signed-in';
+        }
+        if (this.systemEmail) {
+            this.systemCheckedAt = this.now();
+            this.systemProbeCacheMs = SYSTEM_PROBE_CACHE_MS;
+        }
+    }
+    snapshot() {
+        this.syncFromDisk();
+        const activeId = this.activeRecordId();
+        const system = {
+            id: SYSTEM_ACCOUNT_ID,
+            alias: SYSTEM_ACCOUNT_ALIAS,
+            ...(this.systemEmail ? { email: this.systemEmail } : {}),
+            system: true,
+            active: activeId === SYSTEM_ACCOUNT_ID,
+            ready: this.isSystemReady(),
+            createdAt: 0,
+        };
+        const isolated = this.file.accounts.map((row) => ({
+            id: row.id,
+            alias: row.alias,
+            ...(row.email ? { email: row.email } : {}),
+            system: false,
+            active: activeId === row.id,
+            ready: hasVerifiedIsolatedSignIn(row.dir),
+            createdAt: row.createdAt,
+        }));
+        return { accounts: [system, ...isolated], activeAccountId: activeId, auth: { ...this.auth } };
+    }
+    active() {
+        this.syncFromDisk();
+        const id = this.activeRecordId();
+        return this.resolve(id) ?? this.systemResolved();
+    }
+    resolve(id) {
+        this.syncFromDisk();
+        if (id === SYSTEM_ACCOUNT_ID)
+            return this.systemResolved();
+        const found = this.file.accounts.find((row) => row.id === id);
+        if (!found)
+            return undefined;
+        return {
+            id: found.id,
+            alias: found.alias,
+            system: false,
+            home: found.dir,
+            dir: found.dir,
+            revision: this.revisions.get(found.id) ?? 0,
+        };
+    }
+    async startLogin(input) {
+        this.assertReadyForAuth();
+        const driver = this.requireAuthDriver();
+        const target = prepareLoginTarget({
+            mode: input.mode,
+            id: input.id,
+            alias: input.alias,
+            stagingKind: 'login',
+            systemReloginMessage: '系统账号使用本机官方 CLI 登录态，请在终端执行 agy acp --login',
+            baseDir: this.baseDir,
+            accounts: this.file.accounts,
+            now: this.now,
+            randomId: this.randomId,
+        });
+        const startingOp = {
+            kind: 'starting',
+            target,
+            abort: new AbortController(),
+            cancelled: false,
+        };
+        this.activeOp = startingOp;
+        this.setAuth({
+            phase: 'preparing',
+            message: '正在启动官方 agy 登录流程…',
+            accountId: target.id,
+            startedAt: this.now(),
+        });
+        let session;
+        let beforeStore;
+        try {
+            ensureAccountSubdirs(target.staging);
+            beforeStore = snapshotIsolatedStoreFiles(target.staging);
+            markIsolationUnverified(target.staging);
+            session = await driver.startInteractiveLogin({
+                accountDir: target.staging,
+                timeoutMs: this.loginTimeoutMs,
+                signal: startingOp.abort.signal,
+            });
+        }
+        catch (error) {
+            if (this.activeOp === startingOp)
+                this.activeOp = undefined;
+            void removePathQuietly(target.staging, this.log);
+            const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+            if (!startingOp.cancelled && !this.disposed) {
+                this.setAuth({ phase: 'failed', message, accountId: target.id });
+            }
+            throw new Error(message);
+        }
+        if (startingOp.cancelled || this.disposed || this.activeOp !== startingOp) {
+            if (this.activeOp === startingOp)
+                this.activeOp = undefined;
+            session.cancel();
+            void removePathQuietly(target.staging, this.log);
+            throw new Error(this.disposed ? '账号服务已卸载' : '登录已取消');
+        }
+        const active = {
+            kind: 'interactive',
+            target,
+            abort: new AbortController(),
+            session,
+            cancelled: false,
+        };
+        this.activeOp = active;
+        const opened = await this.openBrowser?.(session.authUrl).catch(() => false);
+        if (active.cancelled || this.disposed || this.activeOp !== active) {
+            return { snapshot: this.snapshot(), message: this.auth.message ?? '已取消登录' };
+        }
+        this.setAuth({
+            phase: 'waiting',
+            message: opened
+                ? '已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…'
+                : '请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交',
+            authUrl: session.authUrl,
+            accountId: target.id,
+            startedAt: this.auth.startedAt,
+        });
+        active.done = this.finishLogin(active, beforeStore);
+        void active.done;
+        return { snapshot: this.snapshot(), message: this.auth.message ?? '等待 Google 授权…' };
+    }
+    submitCallback(callbackUrl) {
+        if (this.activeOp?.kind !== 'interactive')
+            throw new Error('当前没有等待中的登录流程');
+        this.activeOp.session.submitCode(callbackUrl);
+        this.setAuth({
+            phase: 'exchanging',
+            message: '已提交授权码，官方 agy 正在完成登录…',
+            authUrl: this.auth.authUrl,
+            accountId: this.activeOp.target.id,
+            startedAt: this.auth.startedAt,
+        });
+        return { snapshot: this.snapshot(), message: '已提交给官方 agy，正在完成登录…' };
+    }
+    /**
+     * 通过 refresh_token 导入隔离账号：写入最小过期种子 → 交由官方 `agy login --status` 刷新校验 →
+     * 隔离自证通过后原子提交账号目录（支持取消信号透传与失败回滚）。
+     */
+    async importRefreshToken(input) {
+        this.assertReadyForAuth();
+        const driver = this.requireAuthDriver();
+        const refreshToken = extractRefreshTokenInput(input.refreshToken);
+        const target = prepareLoginTarget({
+            mode: input.mode ?? 'add',
+            id: input.id,
+            alias: input.alias,
+            stagingKind: 'rt',
+            systemReloginMessage: '系统账号使用本机官方 CLI 登录态，不支持通过 RT 覆盖',
+            baseDir: this.baseDir,
+            accounts: this.file.accounts,
+            now: this.now,
+            randomId: this.randomId,
+        });
+        const op = {
+            kind: 'importing',
+            target,
+            abort: new AbortController(),
+            cancelled: false,
+        };
+        this.activeOp = op;
+        this.setAuth({
+            phase: 'exchanging',
+            message: '正在交由官方 agy 验证并刷新 refresh_token…',
+            accountId: target.id,
+            startedAt: this.now(),
+        });
+        let resolveDone;
+        op.done = new Promise((resolve) => {
+            resolveDone = resolve;
+        });
+        const isStale = () => this.disposed || op.cancelled || this.activeOp !== op;
+        const ensureActive = () => {
+            if (this.disposed)
+                throw new Error('插件已停止，导入已取消');
+            if (op.cancelled || this.activeOp !== op)
+                throw new Error('导入已取消');
+            if (target.kind === 'relogin') {
+                this.syncFromDisk();
+                if (!this.file.accounts.some((row) => row.id === target.id)) {
+                    throw new Error('目标账号已删除，导入已取消');
+                }
+            }
+        };
+        let movedToTarget = false;
+        try {
+            ensureAccountSubdirs(target.staging);
+            markIsolationUnverified(target.staging);
+            await writeRefreshTokenSeed(target.staging, refreshToken);
+            ensureActive();
+            const probe = await driver.probeAccountStatus({
+                accountDir: target.staging,
+                timeoutMs: 25_000,
+                signal: op.abort.signal,
+            });
+            ensureActive();
+            if (!probe.signedIn) {
+                throw new Error(probe.error
+                    ? `官方 agy 无法使用该 refresh_token 登录：${probe.error}`
+                    : 'refresh_token 无效、已过期，或不属于官方 Antigravity 客户端');
+            }
+            if (!hasIsolatedStoreFile(target.staging)) {
+                throw new Error('官方 agy 未在隔离目录保存登录态，已中止导入以保护系统登录');
+            }
+            clearIsolationUnverified(target.staging);
+            const autoActivated = await this.commitStagedAccount(target, probe.email, isStale, () => {
+                movedToTarget = true;
+            }, true);
+            const doneMessage = autoActivated
+                ? 'RT 导入成功（已由官方 agy 校验），已切换到该账号'
+                : 'RT 导入成功（已由官方 agy 校验）；点「使用此账号」切换';
+            this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id });
+            this.emitChange({ kind: 'login', accountId: target.id });
+            return { snapshot: this.snapshot(), message: doneMessage };
+        }
+        catch (error) {
+            await removePathQuietly(target.staging, this.log);
+            if (movedToTarget)
+                await this.rollbackMovedTarget(target);
+            const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+            if (!isStale()) {
+                this.setAuth({ phase: 'failed', message, accountId: target.id });
+                this.log?.warn?.('antigravity-acp: RT 导入失败', message);
+            }
+            throw new Error(message);
+        }
+        finally {
+            if (this.activeOp === op)
+                this.activeOp = undefined;
+            resolveDone();
+        }
+    }
+    async cancelLogin() {
+        const op = this.activeOp;
+        if (!op)
+            return { snapshot: this.snapshot(), message: '当前没有进行中的登录' };
+        this.activeOp = undefined;
+        const done = abortAuthOp(op);
+        this.setAuth({ phase: 'cancelled', message: '已取消登录', accountId: op.target.id });
+        const settled = await settleAuthOpBounded(done, CANCEL_SETTLE_WAIT_MS);
+        if (settled)
+            await removePathQuietly(op.target.staging, this.log);
+        return { snapshot: this.snapshot(), message: '已取消登录' };
+    }
+    activate(id) {
+        this.syncFromDisk();
+        if (id !== SYSTEM_ACCOUNT_ID && !this.file.accounts.some((row) => row.id === id)) {
+            throw new Error('账号不存在或已删除');
+        }
+        this.file.activeAccountId = id;
+        this.persist();
+        this.emitChange({ kind: 'activate', accountId: id });
+        return { snapshot: this.snapshot(), message: '已切换当前账号（将在下次连接时生效）' };
+    }
+    async remove(id) {
+        if (id === SYSTEM_ACCOUNT_ID)
+            throw new Error('系统账号不可删除');
+        this.syncFromDisk();
+        const index = this.file.accounts.findIndex((row) => row.id === id);
+        if (index < 0)
+            throw new Error('账号不存在或已删除');
+        let cancelledOp;
+        if (this.activeOp?.target.id === id) {
+            cancelledOp = this.activeOp;
+            this.activeOp = undefined;
+            abortAuthOp(cancelledOp);
+            this.setAuth({ phase: 'cancelled', message: '目标账号已删除，登录已取消', accountId: id });
+        }
+        const [removed] = this.file.accounts.splice(index, 1);
+        if (this.file.activeAccountId === id)
+            this.file.activeAccountId = SYSTEM_ACCOUNT_ID;
+        this.persist();
+        this.revisions.delete(id);
+        if (cancelledOp) {
+            await settleAuthOpBounded(cancelledOp.done, CANCEL_SETTLE_WAIT_MS);
+            await removePathQuietly(cancelledOp.target.staging, this.log);
+        }
+        await this.runBeforeReplaceOrRemoveAccountDir(id);
+        await removePathQuietly(removed?.dir, this.log);
+        this.emitChange({ kind: 'remove', accountId: id });
+        return { snapshot: this.snapshot(), message: `已删除账号「${removed?.alias ?? id}」` };
+    }
+    async dispose() {
+        this.disposed = true;
+        if (this.authReset) {
+            clearTimeout(this.authReset);
+            this.authReset = undefined;
+        }
+        const op = this.activeOp;
+        this.activeOp = undefined;
+        if (op) {
+            const done = abortAuthOp(op);
+            await settleAuthOpBounded(done, CANCEL_SETTLE_WAIT_MS);
+            await removePathQuietly(op.target.staging, this.log);
+        }
+    }
+    async [Symbol.asyncDispose]() {
+        await this.dispose();
+    }
+    /* ── 内部方法 ────────────────────────────────────────────────────── */
+    assertReadyForAuth() {
+        this.syncFromDisk();
+        if (this.disposed)
+            throw new Error('账号服务已卸载');
+        if (this.activeOp)
+            throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录');
+    }
+    requireAuthDriver() {
+        if (!this.authDriver) {
+            throw new Error('官方 agy 登录驱动未初始化，请先确认官方 CLI 已安装');
+        }
+        return this.authDriver;
+    }
+    async finishLogin(active, beforeStore) {
+        const { target } = active;
+        let movedToTarget = false;
+        const isStale = () => active.cancelled || this.disposed || this.activeOp !== active;
+        try {
+            const outcome = await active.session.result;
+            if (isStale()) {
+                await removePathQuietly(target.staging, this.log);
+                return;
+            }
+            const afterStore = snapshotIsolatedStoreFiles(target.staging);
+            if (afterStore.size === 0 || !hasUpdatedIsolatedStoreFile(beforeStore, afterStore)) {
+                throw new Error('官方 agy 未在隔离账号目录写入登录态，已中止以保护系统账号');
+            }
+            let email = outcome.email;
+            if (!email && this.authDriver) {
+                const probe = await this.authDriver.probeAccountStatus({
+                    accountDir: target.staging,
+                    timeoutMs: 20_000,
+                    signal: active.abort.signal,
+                });
+                if (isStale()) {
+                    await removePathQuietly(target.staging, this.log);
+                    return;
+                }
+                if (!probe.signedIn) {
+                    throw new Error(probe.error ? `隔离账号登录后验证失败：${probe.error}` : '隔离账号登录后未检测到有效登录态');
+                }
+                email = probe.email;
+            }
+            if (isStale()) {
+                await removePathQuietly(target.staging, this.log);
+                return;
+            }
+            clearIsolationUnverified(target.staging);
+            const autoActivated = await this.commitStagedAccount(target, email, isStale, () => {
+                movedToTarget = true;
+            }, false);
+            if (autoActivated === undefined)
+                return;
+            if (this.activeOp === active)
+                this.activeOp = undefined;
+            const doneMessage = autoActivated ? '登录成功，已切换到该账号' : '登录成功；点「使用此账号」切换';
+            this.setAuth({ phase: 'done', message: doneMessage, accountId: target.id });
+            this.emitChange({ kind: 'login', accountId: target.id });
+        }
+        catch (error) {
+            const ownedLock = this.activeOp === active;
+            if (ownedLock)
+                this.activeOp = undefined;
+            await removePathQuietly(target.staging, this.log);
+            if (movedToTarget)
+                await this.rollbackMovedTarget(target);
+            if (active.cancelled || this.disposed || !ownedLock)
+                return;
+            const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+            this.setAuth({ phase: 'failed', message, accountId: target.id });
+            this.log?.warn?.('antigravity-acp: 账号登录失败', message);
+        }
+    }
+    /**
+     * 统一的暂存目录提交事务（`finishLogin` 与 `importRefreshToken` 共用）：
+     * 返回 `boolean` 表示是否自动切换为当前账号；仅在 `throwOnCancel=false` 且被取消/删除时返回 `undefined`。
+     */
+    async commitStagedAccount(target, email, isStale, onMoved, throwOnCancel) {
+        const abortOrReturn = async (reason) => {
+            if (throwOnCancel)
+                throw new Error(reason ?? (this.disposed ? '插件已停止，导入已取消' : '导入已取消'));
+            await removePathQuietly(target.staging, this.log);
+            if (reason) {
+                if (this.activeOp?.target.id === target.id)
+                    this.activeOp = undefined;
+                this.setAuth({ phase: 'cancelled', message: reason, accountId: target.id });
+            }
+            return undefined;
+        };
+        if (target.kind === 'add') {
+            if (this.activeRecordId() === SYSTEM_ACCOUNT_ID && !hasIsolatedStoreFile(this.homeDir) && this.authDriver) {
+                await this.refreshSystemReady(true);
+                if (isStale())
+                    return abortOrReturn();
+            }
+        }
+        else {
+            this.syncFromDisk();
+            if (!this.file.accounts.some((row) => row.id === target.id)) {
+                return abortOrReturn('目标账号已删除，登录已取消');
+            }
+            this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1);
+            await this.runBeforeReplaceOrRemoveAccountDir(target.id);
+            if (isStale())
+                return abortOrReturn();
+            this.syncFromDisk();
+            if (!this.file.accounts.some((row) => row.id === target.id)) {
+                return abortOrReturn('目标账号已删除，登录已取消');
+            }
+        }
+        await this.replaceAccountDir(target.staging, target.home);
+        onMoved();
+        if (isStale()) {
+            await this.rollbackMovedTarget(target);
+            return abortOrReturn();
+        }
+        let autoActivated = false;
+        if (target.kind === 'add') {
+            autoActivated = this.commitNewAccount(target, target.home, email);
+        }
+        else {
+            this.syncFromDisk();
+            const record = this.file.accounts.find((row) => row.id === target.id);
+            if (!record) {
+                await removePathQuietly(target.home, this.log);
+                return abortOrReturn('目标账号已删除，登录已取消');
+            }
+            if (email)
+                record.email = email;
+            this.persist();
+        }
+        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1);
+        return autoActivated;
+    }
+    async rollbackMovedTarget(target) {
+        if (target.kind === 'add') {
+            await removePathQuietly(target.home, this.log);
+            return;
+        }
+        this.syncFromDisk();
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+            await removePathQuietly(target.home, this.log);
+        }
+    }
+    commitNewAccount(target, dir, email) {
+        this.syncFromDisk();
+        const record = {
+            id: target.id,
+            alias: target.alias ?? `账号 ${this.file.accounts.length + 2}`,
+            ...(email ? { email } : {}),
+            dir,
+            createdAt: this.now(),
+        };
+        this.file.accounts.push(record);
+        this.knownIds.add(record.id);
+        const activeId = this.activeRecordId();
+        const activeReady = activeId === SYSTEM_ACCOUNT_ID
+            ? this.isSystemReady()
+            : hasVerifiedIsolatedSignIn(this.file.accounts.find((row) => row.id === activeId)?.dir ?? '');
+        if (!activeReady)
+            this.file.activeAccountId = record.id;
+        this.persist();
+        return !activeReady;
+    }
+    async runBeforeReplaceOrRemoveAccountDir(accountId) {
+        if (!this.beforeReplaceOrRemoveAccountDir)
+            return;
+        try {
+            await this.beforeReplaceOrRemoveAccountDir(accountId);
+        }
+        catch (error) {
+            this.log?.warn?.(`antigravity-acp: 账号 ${accountId} 替换/删除前退位钩子执行失败`, error);
+        }
+    }
+    setAuth(next) {
+        this.auth = next;
+        if (this.authReset) {
+            clearTimeout(this.authReset);
+            this.authReset = undefined;
+        }
+        if (next.phase === 'done' || next.phase === 'cancelled') {
+            this.authReset = setTimeout(() => {
+                if (this.auth === next)
+                    this.auth = { phase: 'idle' };
+            }, AUTH_TERMINAL_RESET_MS);
+            this.authReset.unref?.();
+        }
+    }
+    readDiskSig() {
+        try {
+            const stat = statSync(accountsFilePath(this.baseDir));
+            return `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+        }
+        catch (error) {
+            return error.code === 'ENOENT' ? 'ENOENT' : `err:${this.now()}`;
+        }
+    }
+    emitChange(event) {
+        this.onChange?.();
+        for (const listener of this.changeListeners) {
+            try {
+                listener(event);
+            }
+            catch {
+                /* 订阅方异常不影响账号状态机 */
+            }
+        }
+    }
+    syncFromDisk() {
+        const sig = this.readDiskSig();
+        if (sig === this.lastDiskSig)
+            return;
+        try {
+            const latest = loadAccountsFile(this.baseDir);
+            this.file = latest;
+            this.lastDiskSig = sig;
+            for (const row of latest.accounts)
+                this.knownIds.add(row.id);
+        }
+        catch (error) {
+            this.log?.warn?.('antigravity-acp: 同步账号配置失败，继续沿用内存快照', error);
+        }
+    }
+    persist() {
+        saveAccountsFile(this.baseDir, this.file, this.knownIds);
+        this.lastDiskSig = this.readDiskSig();
+    }
+    activeRecordId() {
+        const id = this.file.activeAccountId;
+        if (id && id !== SYSTEM_ACCOUNT_ID && this.file.accounts.some((row) => row.id === id))
+            return id;
+        return SYSTEM_ACCOUNT_ID;
+    }
+    systemResolved() {
+        return {
+            id: SYSTEM_ACCOUNT_ID,
+            alias: SYSTEM_ACCOUNT_ALIAS,
+            system: true,
+            home: this.homeDir,
+            revision: this.revisions.get(SYSTEM_ACCOUNT_ID) ?? 0,
+        };
+    }
+    isSystemReady() {
+        if (this.systemProbeState === 'signed-in')
+            return true;
+        if (this.systemProbeState === 'signed-out')
+            return false;
+        return hasIsolatedStoreFile(this.homeDir);
+    }
+    replaceAccountDir(staging, targetHome) {
+        return replaceAccountDir(this.baseDir, staging, targetHome, this.now, this.log);
+    }
+}
+//# sourceMappingURL=manager.js.map

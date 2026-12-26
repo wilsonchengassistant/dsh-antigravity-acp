@@ -1,0 +1,214 @@
+/**
+ * 官方 `agy` CLI 只读额度与模型清单查询（`usage --json`、`models`）。
+ */
+import { withAbort } from '../core/abort.js';
+import { asRecord } from '../core/guards.js';
+import { foldCliModelFamilies, parseAgyModels } from '../shared/model-families.js';
+import { checkQuotaAllowanceForModel } from '../shared/model-groups.js';
+import { classifyAgyAccountRefusal, refusalToQuotaError } from './account-refusal.js';
+import { AGY_CLI_TIMEOUT_MS, AgyCliError, CLI_AUTH_FAILURE_RE } from './cli-runner.js';
+import { redactSensitiveText } from './redact.js';
+/** Host 侧额度快照缓存有效期（CLI 单次冷启约 6–7s，2 分钟缓存 + SWR 兼顾实时性与流畅度）。 */
+export const QUOTA_CACHE_MS = 120_000;
+/** 429 交叉校验的额度探测时限。CLI 单次冷启约 6–7s；超时或出错一律按「未知」处理，不拖住失败收尾。 */
+export const QUOTA_PROBE_TIMEOUT_MS = 12_000;
+function firstString(value) {
+    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+function stringArray(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    const out = [];
+    const seen = new Set();
+    for (const item of value) {
+        if (typeof item !== 'string')
+            continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed))
+            continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+    }
+    return out.length > 0 ? out : undefined;
+}
+export async function fetchAgyModels(run, cliPath, homeDir, signal) {
+    const result = await run({
+        argv: [cliPath, 'models'],
+        timeoutMs: AGY_CLI_TIMEOUT_MS,
+        ...(homeDir ? { homeDir } : {}),
+        ...(signal ? { signal } : {}),
+    });
+    if (result.exitCode !== 0) {
+        const refusal = classifyAgyAccountRefusal(result.stderr) ?? classifyAgyAccountRefusal(result.stdout);
+        if (refusal) {
+            throw new AgyCliError('cli-failed', refusal.message);
+        }
+        throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${redactSensitiveText(result.stderr).slice(-300)}`);
+    }
+    const models = parseAgyModels(result.stdout);
+    if (models.length === 0) {
+        throw new AgyCliError('cli-bad-output', 'agy models 输出里没有模型');
+    }
+    return foldCliModelFamilies(models);
+}
+export function parseAgyUsage(value, updatedAt = new Date().toISOString()) {
+    const root = asRecord(value) ?? {};
+    const command = asRecord(root.command) ?? {};
+    const data = asRecord(command.data) ?? {};
+    if (root.status !== 'SUCCESS' || command.name !== 'usage') {
+        throw new AgyCliError('cli-bad-output', 'agy /usage 未返回成功的本地额度报告');
+    }
+    const plan = firstString(data.plan_name);
+    const description = firstString(data.description);
+    const rawGroups = Array.isArray(data.groups) ? data.groups : [];
+    const groups = rawGroups.map((item) => {
+        const g = asRecord(item) ?? {};
+        const rawBuckets = Array.isArray(g.buckets) ? g.buckets : [];
+        const buckets = rawBuckets.map((entry) => {
+            const b = asRecord(entry) ?? {};
+            const bucketId = firstString(b.id);
+            const fraction = typeof b.remaining_fraction === 'number' &&
+                Number.isFinite(b.remaining_fraction) &&
+                b.remaining_fraction >= 0 &&
+                b.remaining_fraction <= 1
+                ? b.remaining_fraction
+                : undefined;
+            const pct = fraction !== undefined ? Math.round(fraction * 10000) / 100 : undefined;
+            const amount = typeof b.remaining_amount === 'number' && Number.isFinite(b.remaining_amount) && b.remaining_amount >= 0
+                ? b.remaining_amount
+                : undefined;
+            const desc = firstString(b.description);
+            const win = firstString(b.window);
+            const reset = firstString(b.reset_time);
+            return {
+                ...(bucketId ? { id: bucketId } : {}),
+                name: firstString(b.name) ?? '额度',
+                ...(desc ? { description: desc } : {}),
+                ...(win ? { window: win } : {}),
+                ...(fraction !== undefined ? { remainingFraction: fraction } : {}),
+                ...(pct !== undefined ? { remainingPct: pct } : {}),
+                ...(amount !== undefined ? { remainingAmount: amount } : {}),
+                ...(reset ? { resetTime: reset } : {}),
+                disabled: b.disabled === true,
+            };
+        });
+        const id = firstString(g.id);
+        const desc = firstString(g.description);
+        const models = stringArray(g.models);
+        return {
+            ...(id ? { id } : {}),
+            name: firstString(g.name) ?? '额度',
+            ...(desc ? { description: desc } : {}),
+            ...(models ? { models } : {}),
+            buckets,
+        };
+    });
+    return {
+        status: 'ok',
+        updatedAt,
+        ...(plan ? { plan } : {}),
+        ...(description ? { description } : {}),
+        groups,
+    };
+}
+export async function fetchAgyUsage(run, cliPath, homeDir, signal) {
+    const updatedAt = new Date().toISOString();
+    try {
+        // 统一走官方 `agy usage --json`（agy 1.5.22+）：不创建对话记录、不写 conversations/*.db。
+        const result = await run({
+            argv: [cliPath, 'usage', '--json'],
+            timeoutMs: AGY_CLI_TIMEOUT_MS,
+            ...(homeDir ? { homeDir } : {}),
+            ...(signal ? { signal } : {}),
+        });
+        let parsedJson;
+        try {
+            if (result.stdout.trim())
+                parsedJson = JSON.parse(result.stdout);
+        }
+        catch {
+            parsedJson = undefined;
+        }
+        const parsedRecord = asRecord(parsedJson);
+        const jsonErrorText = typeof parsedRecord?.error === 'string' ? parsedRecord.error : '';
+        const refusal = classifyAgyAccountRefusal(jsonErrorText) ??
+            classifyAgyAccountRefusal(result.stderr) ??
+            classifyAgyAccountRefusal(result.stdout);
+        if (refusal) {
+            return refusalToQuotaError(refusal, updatedAt);
+        }
+        if (result.exitCode !== 0) {
+            const rawDetail = jsonErrorText || result.stderr.trim() || result.stdout.trim();
+            const detail = redactSensitiveText(rawDetail).slice(-500);
+            const unauth = CLI_AUTH_FAILURE_RE.test(detail);
+            return {
+                status: 'error',
+                updatedAt,
+                groups: [],
+                error: {
+                    code: unauth ? 'token-missing' : 'request-failed',
+                    message: unauth
+                        ? '当前账号未登录或登录已失效，请重新登录 Antigravity 账号'
+                        : `agy usage 退出码 ${result.exitCode}${detail ? `：${detail}` : ''}`,
+                },
+            };
+        }
+        if (parsedJson === undefined) {
+            throw new AgyCliError('cli-bad-output', 'agy usage 输出不是合法 JSON');
+        }
+        return parseAgyUsage(parsedJson, updatedAt);
+    }
+    catch (error) {
+        const message = redactSensitiveText(error instanceof Error ? error.message : String(error));
+        const refusal = classifyAgyAccountRefusal(message);
+        if (refusal) {
+            return refusalToQuotaError(refusal, updatedAt);
+        }
+        const isAuthError = (error instanceof AgyCliError && error.code === 'auth-required') || CLI_AUTH_FAILURE_RE.test(message);
+        return {
+            status: 'error',
+            updatedAt,
+            groups: [],
+            error: {
+                code: error instanceof AgyCliError && error.code === 'cli-bad-output'
+                    ? 'bad-response'
+                    : isAuthError
+                        ? 'token-missing'
+                        : 'request-failed',
+                message,
+            },
+        };
+    }
+}
+/**
+ * 强制跑一次 `agy usage --json` 并判定指定模型是否还有额度。不走 Host 侧 2 分钟缓存：
+ * 调用方刚收到上游 429，缓存里的旧读数正是这次要核对的对象。
+ * 任何失败（CLI 缺失、超时、账号拒绝、输出不合预期）都返回 `unknown`，绝不抛出。
+ */
+export async function probeQuotaAllowance(run, cliPath, model, homeDir, parentSignal, options) {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(parentSignal?.reason);
+    if (parentSignal?.aborted)
+        onAbort();
+    else
+        parentSignal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(new Error('额度探测超时')), QUOTA_PROBE_TIMEOUT_MS);
+    try {
+        // `withAbort` 限制的是等待时间：执行器收到中止后还要等子进程退出（另有终止宽限），
+        // 只发中止信号而不限等待的话，迟到的成功结果仍会被当成有效结论。
+        const snapshot = await withAbort(fetchAgyUsage(run, cliPath, homeDir, controller.signal), controller.signal, '额度探测已中止');
+        const checked = checkQuotaAllowanceForModel(snapshot, model);
+        if (options?.allowFamilyFallback === false && checked.matchKind === 'family-fallback') {
+            return 'unknown';
+        }
+        return checked.allowance;
+    }
+    catch {
+        return 'unknown';
+    }
+    finally {
+        clearTimeout(timer);
+        parentSignal?.removeEventListener('abort', onAbort);
+    }
+}
+//# sourceMappingURL=agy-usage.js.map

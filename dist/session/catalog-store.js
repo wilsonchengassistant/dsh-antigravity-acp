@@ -1,0 +1,873 @@
+/**
+ * 全局唯一的模型目录与元数据仓库（单一 Per-Model 状态 Map 架构）。
+ *
+ * 职责：
+ * - 只观测，不自造：模型来自 ACP `session/new` / `config_option_update` 观测（或同版本磁盘缓存）
+ *   与官方只读 `agy models` 清单并集；
+ * - 按模型维度隔离 `thought_level` 档位元数据（并集官方 CLI 家族档位，避免 Hydrogen/Neon 的
+ *   `xhigh` 串台到 Carbon/Claude 或被其它模型冲掉）；
+ * - 统一管理实测上下文窗口容量与图像输入能力；
+ * - 统一应用 `hiddenModels` 过滤，对设置页提供未过滤的完整行。
+ */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { throwIfAborted, withAbort } from '../core/abort.js';
+import { isRecord } from '../core/guards.js';
+import { effortRank, foldCliModelFamilies, TIER_LABELS } from '../shared/model-families.js';
+import { canonicalHiddenModels } from '../shared/model-groups.js';
+import { PROVIDER_ID } from '../shared/rpc-contract.js';
+import { writeAtomicJson } from '../storage/atomic-fs.js';
+import { findModelSelector, findThoughtLevelSelector } from './model-router.js';
+const CATALOG_CACHE_FORMAT = 3;
+const CATALOG_FILE = 'catalog.json';
+/**
+ * `agy 1.5.32+` 启用 `AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` 后，ACP 执行器经
+ * `ClampCheckpointConfigForModelInfo` 按 `contextWindow - maxOutputTokens` 裁剪得到的真实上限
+ * （见 docs/claims.md #46、#68）：
+ * - Gemini 4 系列及默认 Orchestrator（1,048,576 - 262,144）：`786,432`；
+ * - Claude 5.5 系列（1,000,000 - 128,000）：`872,000`；
+ * - Orchestrator Argon（1,048,576 - 65,536）：`983,040`。
+ *
+ * 对外上报给 DSH 的上下文窗口统一按模型族真实上限封顶，确保 DSH 水位显示精确且自身自动压缩与
+ * `session/fork` 抢先于上游静默 Checkpoint 触发；`catalog.json` 仍保留上游原始观测值。
+ */
+export const AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW = 786_432;
+export const AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW = 872_000;
+export const AGY_ACP_ARGON_MAX_CONTEXT_WINDOW = 983_040;
+const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000;
+const ARGON_MODEL_RE = /(?:^|[-_])argon(?:$|[-_])/i;
+/** 返回 `agy 1.5.32+`（`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`）下指定模型族的实际有效上下文窗口上限。 */
+export function effectiveMaxContextWindowFor(modelId) {
+    if (ARGON_MODEL_RE.test(modelId))
+        return AGY_ACP_ARGON_MAX_CONTEXT_WINDOW;
+    if (/claude/i.test(modelId))
+        return AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW;
+    return AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW;
+}
+/**
+ * 尚未拿到真实会话 `usage_update.size` 前的家族默认上下文窗口，避免已有会话首次切入
+ * Antigravity 模型时被 DSH `compaction-basic` 的 `no context capacity` 检查直接阻断。
+ * 仅作内存兜底，绝不写入 `catalog.json`；一旦收到上游实测值即被精确覆盖（且仍受模型族上限约束）。
+ */
+export function defaultContextWindowFor(modelId) {
+    if (ARGON_MODEL_RE.test(modelId))
+        return AGY_ACP_ARGON_MAX_CONTEXT_WINDOW;
+    if (/gemini/i.test(modelId))
+        return AGY_ACP_EFFECTIVE_MAX_CONTEXT_WINDOW;
+    if (/claude/i.test(modelId))
+        return AGY_ACP_CLAUDE_MAX_CONTEXT_WINDOW;
+    return DEFAULT_FALLBACK_CONTEXT_WINDOW;
+}
+/**
+ * 非权威观测时要保留的 `currentValue`：只在它仍是这个模型声明的档位时才留下。
+ * 指向未声明档位的默认值会被 DSH 判为非法元数据，整条模型不可用。
+ */
+function keepDeclared(current, options) {
+    if (current === undefined)
+        return undefined;
+    return options.some((opt) => opt.value === current) ? current : undefined;
+}
+/**
+ * 校验并清洗磁盘缓存中的 `thoughtLevel.options` 项，确保完全满足 DSH `LlmRuntime.normalizeModelInfo` 契约
+ * （非空 `value` / 非空 `name` / 可选字符串 `description`），防止损坏缓存触发 `INVALID_MODEL_REASONING`。
+ */
+function sanitizeCachedThoughtOptions(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const cleaned = [];
+    for (const item of raw) {
+        if (!isRecord(item))
+            continue;
+        if (typeof item.value !== 'string' || item.value.length === 0)
+            continue;
+        if (typeof item.name !== 'string' || item.name.length === 0)
+            continue;
+        if (item.description !== undefined && typeof item.description !== 'string')
+            continue;
+        cleaned.push({
+            value: item.value,
+            name: item.name,
+            ...(item.description === undefined ? {} : { description: item.description }),
+        });
+    }
+    return cleaned;
+}
+function serializeThoughtLevel(selector) {
+    return {
+        configId: selector.configId,
+        options: selector.options.map((opt) => ({
+            value: opt.value,
+            name: opt.name,
+            ...(opt.description ? { description: opt.description } : {}),
+        })),
+        ...(selector.currentValue ? { currentValue: selector.currentValue } : {}),
+    };
+}
+function sameModelEntry(a, b) {
+    if (a === b)
+        return true;
+    if (!a || !b)
+        return false;
+    return a.id === b.id && a.name === b.name && a.description === b.description && a.contextWindow === b.contextWindow;
+}
+function sameTierList(a, b) {
+    if (a === b)
+        return true;
+    if (!a || !b)
+        return false;
+    if (a.length !== b.length)
+        return false;
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i])
+            return false;
+    }
+    return true;
+}
+function isStateEmpty(state) {
+    return (state.acp === undefined &&
+        state.acpTiers === undefined &&
+        state.cli === undefined &&
+        state.cliTiers === undefined &&
+        state.contextWindow === undefined &&
+        state.thoughtLevel === undefined);
+}
+export class CatalogStore {
+    /** 单一按模型 ID 索引的状态仓库，消除多 Map 漂移。 */
+    #entries = new Map();
+    #thoughtLevel;
+    #imageSupported;
+    #cacheLoaded = false;
+    #hasDiskCache = false;
+    #initialCliUnionDone = false;
+    #cliRefreshRequested = false;
+    #cacheLoading;
+    #cliRefreshing;
+    #cliRefreshForced = false;
+    #cliEpoch = 0;
+    /** 检测到 ACP 模型目录收缩或磁盘缓存疑似残缺时置位，促使 `listAllModels` 触发 CLI 补齐。 */
+    #catalogShrinkDetected = false;
+    #writes = Promise.resolve();
+    #options;
+    constructor(options = {}) {
+        this.#options = options;
+    }
+    get imageSupported() {
+        return this.#imageSupported;
+    }
+    get shrinkDetected() {
+        return this.#catalogShrinkDetected;
+    }
+    setImageSupported(supported) {
+        if (this.#imageSupported === supported)
+            return;
+        this.#imageSupported = supported;
+        this.#options.onCatalogChanged?.();
+    }
+    clearCliModels() {
+        this.#cliEpoch += 1;
+        this.#cliRefreshing = undefined;
+        this.#cliRefreshForced = false;
+        this.#initialCliUnionDone = false;
+        this.#cliRefreshRequested = true;
+        for (const [id, state] of this.#entries) {
+            if (state.cli !== undefined)
+                delete state.cli;
+            if (state.cliTiers !== undefined)
+                delete state.cliTiers;
+            if (isStateEmpty(state))
+                this.#entries.delete(id);
+        }
+    }
+    noteContextWindow(modelId, size) {
+        if (!modelId || !Number.isFinite(size) || size <= 0)
+            return;
+        const rounded = Math.trunc(size);
+        const state = this.#getOrCreate(modelId);
+        if (state.contextWindow === rounded)
+            return;
+        state.contextWindow = rounded;
+        if (state.acp)
+            state.acp.contextWindow = rounded;
+        this.#enqueueSave();
+        this.#options.onCatalogChanged?.();
+    }
+    /**
+     * 吸收一次 agent `session/new` / `set_config_option` / `config_option_update` 返回的 configOptions。
+     *
+     * - `currentValue`（思考档位）会成为模型元数据的 `defaultEffort`，**只有聊天会话有权写它**
+     *   （标题 / 压缩 / 探针等 `authoritative: false` 观测只学选项表、保留已有 `currentValue`）。
+     * - 同时按 `modelSelector.currentValue` 分模型记录 `state.thoughtLevel`，彻底避免
+     *   Hydrogen/Neon 的 `xhigh` 串台到 Carbon/Claude 或被低档位模型覆盖。
+     */
+    observeConfigOptions(configOptions, options) {
+        if (!configOptions?.length)
+            return false;
+        const authoritative = options?.authoritative !== false;
+        let changed = false;
+        const modelSelector = findModelSelector(configOptions);
+        if (modelSelector && modelSelector.options.length > 0) {
+            const next = new Map();
+            for (const opt of modelSelector.options) {
+                const prevWindow = this.#entries.get(opt.value)?.contextWindow;
+                next.set(opt.value, {
+                    id: opt.value,
+                    name: opt.name,
+                    ...(opt.description ? { description: opt.description } : {}),
+                    ...(prevWindow === undefined ? {} : { contextWindow: prevWindow }),
+                });
+            }
+            const prevAcpIds = [];
+            const missingIds = [];
+            for (const [id, state] of this.#entries) {
+                if (!state.acp)
+                    continue;
+                prevAcpIds.push(id);
+                if (!next.has(id))
+                    missingIds.push(id);
+            }
+            if (missingIds.length > 0 && options?.allowShrink !== true) {
+                // 防止上游常驻 ACP 进程瞬时拉取残缺目录后覆盖整表并持久化到 `catalog.json`（Issue #15）：
+                // 被动 ACP 观测发生收缩时保留既有条目，仅合并新增或更新已有条目元数据。
+                this.#catalogShrinkDetected = true;
+                this.#options.log?.warn(`antigravity-acp: 观测到 ACP 模型目录收缩（${prevAcpIds.length} → ${next.size}，缺失 ${missingIds.join(', ')}），` +
+                    '已保留既有目录缓存并拒绝降级覆盖');
+                for (const [id, entry] of next) {
+                    const state = this.#getOrCreate(id);
+                    if (!sameModelEntry(state.acp, entry)) {
+                        state.acp = entry;
+                        changed = true;
+                    }
+                }
+            }
+            else {
+                if (missingIds.length > 0) {
+                    for (const id of missingIds) {
+                        const state = this.#entries.get(id);
+                        if (state) {
+                            delete state.acp;
+                            if (isStateEmpty(state))
+                                this.#entries.delete(id);
+                            changed = true;
+                        }
+                    }
+                }
+                // 按 agent 声明的新顺序更新条目，保持 `listAllModels()` 展示顺序稳定。
+                const nextIds = [...next.keys()];
+                const orderChanged = prevAcpIds.length !== nextIds.length || prevAcpIds.some((id, idx) => id !== nextIds[idx]);
+                for (const [id, entry] of next) {
+                    const state = this.#getOrCreate(id);
+                    if (!sameModelEntry(state.acp, entry)) {
+                        state.acp = entry;
+                        changed = true;
+                    }
+                }
+                if (orderChanged) {
+                    this.#reorderFront(nextIds);
+                    changed = true;
+                }
+            }
+        }
+        const activeModelId = modelSelector?.currentValue ?? options?.modelId;
+        const thought = findThoughtLevelSelector(configOptions);
+        if (thought && thought.options.length > 0) {
+            // 1. 按模型维度精准记录该模型声明的 thought_level
+            if (activeModelId) {
+                const state = this.#getOrCreate(activeModelId);
+                const prevModel = state.thoughtLevel;
+                const modelCurrent = authoritative
+                    ? thought.currentValue
+                    : keepDeclared(prevModel?.currentValue, thought.options);
+                const nextModel = {
+                    configId: thought.configId,
+                    options: thought.options,
+                    ...(modelCurrent === undefined ? {} : { currentValue: modelCurrent }),
+                };
+                if (JSON.stringify(prevModel ?? null) !== JSON.stringify(nextModel)) {
+                    state.thoughtLevel = nextModel;
+                    changed = true;
+                }
+            }
+            // 2. 更新全局兜底槽（仅用于尚未观测且无 CLI 档位清单的模型）
+            const fallbackCurrent = authoritative
+                ? thought.currentValue
+                : keepDeclared(this.#thoughtLevel?.currentValue, thought.options);
+            const nextFallback = {
+                configId: thought.configId,
+                options: thought.options,
+                ...(fallbackCurrent === undefined ? {} : { currentValue: fallbackCurrent }),
+            };
+            if (JSON.stringify(this.#thoughtLevel ?? null) !== JSON.stringify(nextFallback)) {
+                this.#thoughtLevel = nextFallback;
+                changed = true;
+            }
+        }
+        if (changed) {
+            this.#enqueueSave();
+            this.#options.onCatalogChanged?.();
+        }
+        return changed;
+    }
+    /**
+     * 吸收 ACP `session/new` 或 `session/resume` 响应里附带的 `models.availableModels`
+     *（含带 `-low/-medium/-high/-xhigh` 后缀的完整模型组合），直接折叠得到各家族精确的
+     * `thought_level` 档位清单，无需额外部署或调用 `agy models` CLI 子进程。
+     */
+    observeAvailableModels(source, options) {
+        if (!isRecord(source))
+            return false;
+        const modelsObj = isRecord(source.models) ? source.models : undefined;
+        const rawList = Array.isArray(source.availableModels)
+            ? source.availableModels
+            : Array.isArray(modelsObj?.availableModels)
+                ? modelsObj.availableModels
+                : undefined;
+        if (!rawList || rawList.length === 0)
+            return false;
+        const entries = [];
+        for (const item of rawList) {
+            if (!isRecord(item))
+                continue;
+            const modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
+            if (!modelId)
+                continue;
+            const name = typeof item.name === 'string' && item.name.trim().length > 0 ? item.name.trim() : modelId;
+            entries.push({ id: modelId, name });
+        }
+        if (entries.length === 0)
+            return false;
+        const folded = foldCliModelFamilies(entries);
+        const nextTiers = new Map();
+        let modelsChanged = false;
+        for (const row of folded) {
+            if (row.tiers !== undefined)
+                nextTiers.set(row.id, [...row.tiers]);
+            const state = this.#getOrCreate(row.id);
+            if (!state.acp) {
+                state.acp = {
+                    id: row.id,
+                    name: row.name,
+                    ...(state.contextWindow === undefined ? {} : { contextWindow: state.contextWindow }),
+                };
+                modelsChanged = true;
+            }
+        }
+        let tiersChanged = false;
+        if (options?.allowShrink === true) {
+            for (const [id, state] of this.#entries) {
+                if (state.acpTiers !== undefined && !nextTiers.has(id)) {
+                    delete state.acpTiers;
+                    if (isStateEmpty(state))
+                        this.#entries.delete(id);
+                    tiersChanged = true;
+                }
+            }
+        }
+        for (const [id, tiers] of nextTiers) {
+            const state = this.#getOrCreate(id);
+            if (!sameTierList(state.acpTiers, tiers)) {
+                state.acpTiers = tiers;
+                tiersChanged = true;
+            }
+        }
+        if (modelsChanged || tiersChanged) {
+            this.#enqueueSave();
+            this.#options.onCatalogChanged?.();
+            return true;
+        }
+        return false;
+    }
+    /** 等待所有排队的目录缓存落盘完成。 */
+    async flush() {
+        await this.#writes;
+    }
+    /**
+     * 刷新 CLI 只读清单（用于补齐 ACP 尚未观测到的模型以及每个家族的实际思考档位）。
+     *
+     * 单飞 + 世代守卫：`clearCliModels()` 递增 `#cliEpoch` 并分离在途句柄，防止旧刷新脏写。
+     */
+    async refreshCliModels(force = false, signal) {
+        throwIfAborted(signal, '模型目录刷新已取消');
+        if (!this.#options.loadCliModels)
+            return;
+        if (!force && this.#hasCliModels())
+            return;
+        let inflight = this.#cliRefreshing;
+        // 若当前在途是非强制刷新，显式 force=true 必须等其结束后独立发起强制刷新，
+        // 避免降级并入 force=false 而跳过退役模型收敛。
+        if (inflight && force && !this.#cliRefreshForced) {
+            await withAbort(inflight, signal, '模型目录刷新已取消');
+            inflight = this.#cliRefreshing;
+        }
+        if (!inflight) {
+            const epoch = this.#cliEpoch;
+            this.#cliRefreshForced = force;
+            const cliAbort = new AbortController();
+            let run;
+            run = (async () => {
+                let changed = false;
+                try {
+                    changed = await this.#loadCliModels(force, epoch, cliAbort.signal);
+                }
+                finally {
+                    if (this.#cliRefreshing === run) {
+                        this.#cliRefreshing = undefined;
+                        this.#cliRefreshForced = false;
+                    }
+                }
+                if (changed && epoch === this.#cliEpoch)
+                    this.#options.onCatalogChanged?.();
+            })();
+            void run.catch(() => undefined);
+            this.#cliRefreshing = run;
+            inflight = run;
+            if (signal) {
+                try {
+                    await withAbort(inflight, signal, '模型目录刷新已取消');
+                }
+                catch (error) {
+                    if (signal.aborted && this.#cliRefreshing === run) {
+                        cliAbort.abort(signal.reason);
+                    }
+                    throw error;
+                }
+                return;
+            }
+        }
+        await withAbort(inflight, signal, '模型目录刷新已取消');
+    }
+    async #loadCliModels(force, epoch, signal) {
+        const loadCliModels = this.#options.loadCliModels;
+        if (!loadCliModels)
+            return false;
+        try {
+            const rows = await loadCliModels(force, signal);
+            if (epoch !== this.#cliEpoch)
+                return false;
+            const next = new Map();
+            for (const row of rows) {
+                next.set(row.id, {
+                    entry: { id: row.id, name: row.name },
+                    ...(row.tiers === undefined ? {} : { tiers: [...row.tiers] }),
+                });
+            }
+            let changed = false;
+            for (const [id, state] of this.#entries) {
+                if (!next.has(id)) {
+                    if (state.cli !== undefined) {
+                        delete state.cli;
+                        changed = true;
+                    }
+                    if (state.cliTiers !== undefined) {
+                        delete state.cliTiers;
+                        changed = true;
+                    }
+                    if (isStateEmpty(state))
+                        this.#entries.delete(id);
+                }
+            }
+            for (const [id, item] of next) {
+                const state = this.#getOrCreate(id);
+                if (!sameModelEntry(state.cli, item.entry)) {
+                    state.cli = item.entry;
+                    changed = true;
+                }
+                if (!sameTierList(state.cliTiers, item.tiers)) {
+                    if (item.tiers === undefined)
+                        delete state.cliTiers;
+                    else
+                        state.cliTiers = item.tiers;
+                    changed = true;
+                }
+            }
+            if (next.size > 0) {
+                this.#catalogShrinkDetected = false;
+                this.#initialCliUnionDone = true;
+                this.#cliRefreshRequested = false;
+                if (force) {
+                    const pruned = await this.#pruneRetiredAcpEntriesAgainstCli(next, epoch);
+                    if (pruned)
+                        changed = true;
+                }
+            }
+            return changed;
+        }
+        catch {
+            // CLI 补齐失败不阻断目录读取。
+        }
+        return false;
+    }
+    /**
+     * 用户显式强制刷新（`agy models` 返回非空权威清单）时，收敛真正已下线的历史 ACP 缓存条目，
+     * 避免防收缩保护把官方已退役的模型永久钉死在 `catalog.json` 中。
+     */
+    async #pruneRetiredAcpEntriesAgainstCli(cliModels, epoch) {
+        await this.#ensureCacheLoaded();
+        if (epoch !== this.#cliEpoch)
+            return false;
+        let pruned = false;
+        for (const [id, state] of this.#entries) {
+            if (cliModels.has(id))
+                continue;
+            if (state.acp !== undefined ||
+                state.acpTiers !== undefined ||
+                state.thoughtLevel !== undefined ||
+                state.contextWindow !== undefined) {
+                delete state.acp;
+                delete state.acpTiers;
+                delete state.thoughtLevel;
+                delete state.contextWindow;
+                if (isStateEmpty(state))
+                    this.#entries.delete(id);
+                pruned = true;
+            }
+        }
+        if (pruned)
+            this.#enqueueSave();
+        return pruned;
+    }
+    /** 给 DSH 模型选择器的列表（已过滤 `hiddenModels`）。 */
+    async listVisibleModels(provider = PROVIDER_ID) {
+        const all = await this.listAllModels(provider);
+        const hidden = new Set(canonicalHiddenModels(this.#options.readHiddenModels?.()));
+        return all.filter((model) => !hidden.has(model.id));
+    }
+    /** 给设置页展示的完整模型列表（不含隐藏过滤，以便重新启用）。 */
+    async listAllModels(provider = PROVIDER_ID) {
+        await this.#ensureCacheLoaded();
+        const needsCliUnion = ((!this.#hasDiskCache && !this.#initialCliUnionDone) || this.#cliRefreshRequested) &&
+            this.#options.loadCliModels !== undefined;
+        if ((!this.#hasAcpModels() || this.#catalogShrinkDetected || needsCliUnion) && !this.#hasCliModels()) {
+            await this.refreshCliModels(false);
+        }
+        const merged = new Map();
+        for (const [id, state] of this.#entries) {
+            if (state.acp)
+                merged.set(id, state.acp);
+        }
+        for (const [id, state] of this.#entries) {
+            if (state.cli && !merged.has(id))
+                merged.set(id, state.cli);
+        }
+        const modalities = this.#inputModalities();
+        return [...merged.values()].map((entry) => ({
+            provider,
+            id: entry.id,
+            name: entry.name,
+            ...(entry.description ? { description: entry.description } : {}),
+            ...(modalities === undefined ? {} : { inputModalities: modalities }),
+        }));
+    }
+    async resolveModel(provider, modelId, signal) {
+        throwIfAborted(signal, '模型信息解析已取消');
+        await withAbort(this.#ensureCacheLoaded(), signal, '模型信息解析已取消');
+        const knownFromAcp = this.#entries.get(modelId)?.acpTiers !== undefined;
+        if (!knownFromAcp && !this.#hasCliModels() && !this.#hasCliTiers() && this.#options.loadCliModels) {
+            await this.refreshCliModels(false, signal);
+        }
+        throwIfAborted(signal, '模型信息解析已取消');
+        const state = this.#entries.get(modelId);
+        const known = state?.acp ?? state?.cli;
+        const modalities = this.#inputModalities();
+        const rawContextWindow = state?.contextWindow ?? known?.contextWindow ?? defaultContextWindowFor(modelId);
+        const contextWindow = Math.min(rawContextWindow, effectiveMaxContextWindowFor(modelId));
+        const reasoning = this.#buildReasoningInfo(modelId);
+        return {
+            provider,
+            id: modelId,
+            name: known?.name ?? modelId,
+            ...(known?.description ? { description: known.description } : {}),
+            ...(modalities === undefined ? {} : { inputModalities: modalities }),
+            context: { contextWindow },
+            ...(reasoning ? { reasoning } : {}),
+        };
+    }
+    #getOrCreate(modelId) {
+        let state = this.#entries.get(modelId);
+        if (!state) {
+            state = {};
+            this.#entries.set(modelId, state);
+        }
+        return state;
+    }
+    #reorderFront(orderedIds) {
+        const front = new Map();
+        for (const id of orderedIds) {
+            const state = this.#entries.get(id);
+            if (state)
+                front.set(id, state);
+        }
+        const rest = [];
+        for (const [id, state] of this.#entries) {
+            if (!front.has(id))
+                rest.push([id, state]);
+        }
+        this.#entries.clear();
+        for (const [id, state] of front)
+            this.#entries.set(id, state);
+        for (const [id, state] of rest)
+            this.#entries.set(id, state);
+    }
+    #hasAcpModels() {
+        for (const state of this.#entries.values()) {
+            if (state.acp !== undefined)
+                return true;
+        }
+        return false;
+    }
+    #hasCliModels() {
+        for (const state of this.#entries.values()) {
+            if (state.cli !== undefined)
+                return true;
+        }
+        return false;
+    }
+    #hasCliTiers() {
+        for (const state of this.#entries.values()) {
+            if (state.cliTiers !== undefined)
+                return true;
+        }
+        return false;
+    }
+    #inputModalities() {
+        if (!(this.#options.canReadImages?.() ?? false))
+            return ['text'];
+        if (this.#imageSupported === undefined)
+            return undefined;
+        return this.#imageSupported ? ['text', 'image'] : ['text'];
+    }
+    #declaredTiersFor(modelId) {
+        const state = this.#entries.get(modelId);
+        const acpTiers = state?.acpTiers;
+        const cliTiers = state?.cliTiers;
+        if (acpTiers === undefined && cliTiers === undefined)
+            return undefined;
+        const merged = new Set([...(acpTiers ?? []), ...(cliTiers ?? [])]);
+        return [...merged].sort((a, b) => effortRank(a) - effortRank(b));
+    }
+    #buildReasoningInfo(modelId) {
+        const exact = this.#entries.get(modelId)?.thoughtLevel;
+        const declaredTiers = this.#declaredTiersFor(modelId);
+        // ACP `models.availableModels` 或 CLI 明确表明该家族没有任何档位（如 gemini-pro-orchestrator）
+        // 且 ACP 也未为其单独观测过档位：绝不借用其它模型的全局 thoughtLevel。
+        if (!exact && declaredTiers !== undefined && declaredTiers.length === 0)
+            return undefined;
+        const optionByValue = new Map();
+        const labelLookup = new Map();
+        for (const opt of this.#thoughtLevel?.options ?? []) {
+            labelLookup.set(opt.value, { name: opt.name, ...(opt.description ? { description: opt.description } : {}) });
+        }
+        for (const opt of exact?.options ?? []) {
+            labelLookup.set(opt.value, { name: opt.name, ...(opt.description ? { description: opt.description } : {}) });
+        }
+        if (exact) {
+            for (const opt of exact.options) {
+                optionByValue.set(opt.value, {
+                    value: opt.value,
+                    name: opt.name,
+                    ...(opt.description ? { description: opt.description } : {}),
+                });
+            }
+            // 并上 ACP availableModels / CLI 目录里该家族真实存在的档位（如 Hydrogen / Neon 的 xhigh）。
+            for (const tier of declaredTiers ?? []) {
+                if (!optionByValue.has(tier)) {
+                    const meta = labelLookup.get(tier);
+                    optionByValue.set(tier, {
+                        value: tier,
+                        name: meta?.name ?? TIER_LABELS[tier] ?? tier,
+                        ...(meta?.description ? { description: meta.description } : {}),
+                    });
+                }
+            }
+        }
+        else if (declaredTiers !== undefined && declaredTiers.length > 0) {
+            // 未直接跑过该模型，但 ACP availableModels 或 CLI 已给出该家族的精确档位表：严格只暴露它自己的档位，
+            // 防止 Hydrogen/Neon 的 xhigh 串台到 Carbon/Argon/Claude/Flash。
+            for (const tier of declaredTiers) {
+                const meta = labelLookup.get(tier);
+                optionByValue.set(tier, {
+                    value: tier,
+                    name: meta?.name ?? TIER_LABELS[tier] ?? tier,
+                    ...(meta?.description ? { description: meta.description } : {}),
+                });
+            }
+        }
+        else if (this.#thoughtLevel && this.#thoughtLevel.options.length > 0) {
+            for (const opt of this.#thoughtLevel.options) {
+                optionByValue.set(opt.value, {
+                    value: opt.value,
+                    name: opt.name,
+                    ...(opt.description ? { description: opt.description } : {}),
+                });
+            }
+        }
+        else {
+            return undefined;
+        }
+        const efforts = [...optionByValue.values()]
+            .sort((a, b) => effortRank(a.value) - effortRank(b.value))
+            .map((opt) => ({
+            id: ReasoningEffortId(opt.value),
+            name: opt.name,
+            ...(opt.description ? { description: opt.description } : {}),
+        }));
+        if (efforts.length === 0)
+            return undefined;
+        const values = [...optionByValue.values()];
+        const preferred = keepDeclared(exact?.currentValue, values) ?? keepDeclared(this.#thoughtLevel?.currentValue, values);
+        const defaultValue = preferred ?? efforts.find((e) => e.id.toString() === 'medium')?.id.toString() ?? efforts[0].id.toString();
+        return {
+            efforts,
+            defaultEffort: ReasoningEffortId(defaultValue),
+        };
+    }
+    async #ensureCacheLoaded() {
+        if (this.#cacheLoaded || !this.#options.cacheDir)
+            return;
+        this.#cacheLoading ??= (async () => {
+            try {
+                const raw = await readFile(join(this.#options.cacheDir, CATALOG_FILE), 'utf8');
+                const parsed = JSON.parse(raw);
+                if (parsed.format !== CATALOG_CACHE_FORMAT)
+                    return;
+                if (Array.isArray(parsed.models)) {
+                    if (parsed.models.length > 0)
+                        this.#hasDiskCache = true;
+                    for (const row of parsed.models) {
+                        if (!isRecord(row) ||
+                            typeof row.id !== 'string' ||
+                            !row.id ||
+                            typeof row.name !== 'string' ||
+                            row.name.trim().length === 0) {
+                            continue;
+                        }
+                        const state = this.#getOrCreate(row.id);
+                        const diskWindow = typeof row.contextWindow === 'number' && row.contextWindow > 0 ? Math.trunc(row.contextWindow) : undefined;
+                        if (diskWindow !== undefined && state.contextWindow === undefined) {
+                            state.contextWindow = diskWindow;
+                        }
+                        const effectiveWindow = state.contextWindow ?? diskWindow;
+                        if (!state.acp) {
+                            state.acp = {
+                                id: row.id,
+                                name: row.name,
+                                ...(typeof row.description === 'string' ? { description: row.description } : {}),
+                                ...(effectiveWindow === undefined ? {} : { contextWindow: effectiveWindow }),
+                            };
+                        }
+                        else if (effectiveWindow !== undefined && state.acp.contextWindow === undefined) {
+                            state.acp.contextWindow = effectiveWindow;
+                        }
+                    }
+                }
+                if (!this.#thoughtLevel &&
+                    isRecord(parsed.thoughtLevel) &&
+                    typeof parsed.thoughtLevel.configId === 'string' &&
+                    parsed.thoughtLevel.configId.length > 0) {
+                    const validOptions = sanitizeCachedThoughtOptions(parsed.thoughtLevel.options);
+                    if (validOptions.length > 0) {
+                        const currentValue = keepDeclared(typeof parsed.thoughtLevel.currentValue === 'string' ? parsed.thoughtLevel.currentValue : undefined, validOptions);
+                        this.#thoughtLevel = {
+                            configId: parsed.thoughtLevel.configId,
+                            options: validOptions,
+                            ...(currentValue === undefined ? {} : { currentValue }),
+                        };
+                    }
+                }
+                if (isRecord(parsed.modelThoughtLevels)) {
+                    for (const [modelId, entry] of Object.entries(parsed.modelThoughtLevels)) {
+                        if (!modelId || !isRecord(entry))
+                            continue;
+                        const existing = this.#entries.get(modelId);
+                        if (existing?.thoughtLevel !== undefined)
+                            continue;
+                        if (typeof entry.configId !== 'string' || entry.configId.length === 0)
+                            continue;
+                        const validOptions = sanitizeCachedThoughtOptions(entry.options);
+                        if (validOptions.length === 0)
+                            continue;
+                        const currentValue = keepDeclared(typeof entry.currentValue === 'string' ? entry.currentValue : undefined, validOptions);
+                        this.#getOrCreate(modelId).thoughtLevel = {
+                            configId: entry.configId,
+                            options: validOptions,
+                            ...(currentValue === undefined ? {} : { currentValue }),
+                        };
+                    }
+                }
+                if (isRecord(parsed.acpFamilyTiers)) {
+                    for (const [modelId, tiers] of Object.entries(parsed.acpFamilyTiers)) {
+                        if (!modelId || !Array.isArray(tiers))
+                            continue;
+                        const existing = this.#entries.get(modelId);
+                        if (existing?.acpTiers !== undefined)
+                            continue;
+                        const cleaned = tiers.filter((item) => typeof item === 'string' && item.trim().length > 0);
+                        this.#getOrCreate(modelId).acpTiers = cleaned;
+                    }
+                }
+                // 若旧版磁盘缓存曾被残缺目录污染（`models` 收缩但 `modelThoughtLevels` / `acpFamilyTiers` 仍残留缺失模型），
+                // 标记收缩态，促使 `listAllModels` 自动拉一次 `agy models` 补齐，无需人工删 `catalog.json`。
+                if (this.#hasAcpModels()) {
+                    for (const state of this.#entries.values()) {
+                        if (!state.acp && (state.thoughtLevel !== undefined || state.acpTiers !== undefined)) {
+                            this.#catalogShrinkDetected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch {
+                // 缓存缺失或损坏静默忽略。
+            }
+            finally {
+                this.#cacheLoaded = true;
+            }
+        })();
+        await this.#cacheLoading;
+    }
+    #enqueueSave() {
+        if (!this.#options.cacheDir)
+            return;
+        this.#writes = this.#writes
+            .then(async () => {
+            await this.#ensureCacheLoaded();
+            await this.#saveCache();
+        })
+            .catch(() => {
+            // 缓存写失败不影响正常对话。
+        });
+    }
+    async #saveCache() {
+        if (!this.#options.cacheDir || !this.#hasAcpModels())
+            return;
+        const models = [];
+        const modelThoughtLevels = {};
+        const acpFamilyTiers = {};
+        for (const [modelId, state] of this.#entries) {
+            if (state.acp) {
+                const win = state.contextWindow ?? state.acp.contextWindow;
+                models.push(win === undefined ? state.acp : { ...state.acp, contextWindow: win });
+            }
+            if (state.thoughtLevel) {
+                modelThoughtLevels[modelId] = serializeThoughtLevel(state.thoughtLevel);
+            }
+            if (state.acpTiers !== undefined) {
+                acpFamilyTiers[modelId] = [...state.acpTiers];
+            }
+        }
+        const payload = {
+            format: CATALOG_CACHE_FORMAT,
+            models,
+            ...(this.#thoughtLevel ? { thoughtLevel: serializeThoughtLevel(this.#thoughtLevel) } : {}),
+            ...(Object.keys(modelThoughtLevels).length > 0 ? { modelThoughtLevels } : {}),
+            ...(Object.keys(acpFamilyTiers).length > 0 ? { acpFamilyTiers } : {}),
+        };
+        try {
+            await writeAtomicJson(join(this.#options.cacheDir, CATALOG_FILE), payload, 0o600);
+        }
+        catch {
+            // 缓存写失败不影响正常对话。
+        }
+    }
+}
+//# sourceMappingURL=catalog-store.js.map

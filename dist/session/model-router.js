@@ -1,0 +1,161 @@
+/**
+ * ACP 1.5+ 纯模型 / 思考档位 / 模式选择器路由。
+ *
+ * v1.0 破坏性清理：
+ * - 只认显式 `category === 'model'` 与 `category === 'thought_level'`；
+ * - 不再保留 `server-default` 占位 ID 与旧 agent 的档位后缀路由兼容路径；
+ * - 思考档位不在 agent 声明选项内时直接抛 `AGY_EFFORT_UNSUPPORTED`（绝不静默收敛）。
+ */
+import { LlmError } from '@deepseek-ai/dsh-llm';
+import { AGY_ROUTING_ERROR } from '../core/errors.js';
+export { AGY_ROUTING_ERROR };
+function isSelect(option) {
+    return option.type === 'select';
+}
+export function flattenSelectOptions(options) {
+    if (!Array.isArray(options) || options.length === 0)
+        return [];
+    const first = options[0];
+    if (!first)
+        return [];
+    if ('group' in first) {
+        const flat = [];
+        for (const group of options) {
+            for (const option of group.options)
+                flat.push(option);
+        }
+        return flat;
+    }
+    return [...options];
+}
+export function findModelSelector(configOptions) {
+    if (!configOptions?.length)
+        return undefined;
+    const picked = configOptions.filter(isSelect).find((option) => option.category === 'model');
+    if (!picked)
+        return undefined;
+    return {
+        configId: picked.id,
+        options: flattenSelectOptions(picked.options),
+        ...(picked.currentValue === undefined ? {} : { currentValue: picked.currentValue }),
+    };
+}
+export function findThoughtLevelSelector(configOptions) {
+    if (!configOptions?.length)
+        return undefined;
+    const picked = configOptions.filter(isSelect).find((option) => option.category === 'thought_level');
+    if (!picked)
+        return undefined;
+    return {
+        configId: picked.id,
+        options: flattenSelectOptions(picked.options),
+        ...(picked.currentValue === undefined ? {} : { currentValue: picked.currentValue }),
+    };
+}
+export function normalizeEffort(effort) {
+    const raw = effort === undefined ? undefined : effort.toString().trim().toLowerCase();
+    return raw === undefined || raw === '' ? undefined : raw;
+}
+/**
+ * 判断当前会话的 ACP `configOptions` 是否与目标模型 / 思考档位不一致，需要调用 `session/set_config_option` 原位同步。
+ */
+export function selectionNeedsUpdate(configOptions, model, effort) {
+    const modelSelector = findModelSelector(configOptions);
+    if (!modelSelector || modelSelector.currentValue !== model)
+        return true;
+    const requestedEffort = normalizeEffort(effort);
+    if (requestedEffort !== undefined) {
+        const thoughtSelector = findThoughtLevelSelector(configOptions);
+        if (!thoughtSelector || thoughtSelector.currentValue !== requestedEffort)
+            return true;
+    }
+    return false;
+}
+/**
+ * 为新建、恢复或复用的 ACP 会话设置模型与思考强度（ACP 1.5+ 双通道）。
+ * 返回更新后的 configOptions（供 LiveSession / CatalogStore 同步）。
+ */
+export async function applySessionSelection(input) {
+    let latestOptions = input.configOptions ?? undefined;
+    const modelSelector = findModelSelector(latestOptions);
+    if (!modelSelector) {
+        throw LlmError.fromFailure({
+            message: 'ACP 会话未声明 model 配置选择器，无法设置模型',
+            code: AGY_ROUTING_ERROR.NO_MODEL_SELECTOR,
+        });
+    }
+    // 1. 选模型（若当前会话值已一致且未要求强制同步则跳过无谓往返）。
+    if (input.force === true || modelSelector.currentValue !== input.model) {
+        const resp = await input.link.setConfigOption({ sessionId: input.sessionId, configId: modelSelector.configId, value: input.model }, { signal: input.signal });
+        if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
+            throw LlmError.fromFailure({
+                message: `ACP agent 未返回有效的 configOptions 以确认所选模型（请求=${input.model}）`,
+                code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+            });
+        }
+        latestOptions = resp.configOptions;
+        input.onConfigOptions?.(latestOptions);
+        const confirmed = findModelSelector(latestOptions)?.currentValue;
+        if (confirmed !== input.model) {
+            throw LlmError.fromFailure({
+                message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed ?? '未声明'}）`,
+                code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+            });
+        }
+    }
+    // 2. 选思考强度（仅当用户显式指定了档位）。
+    const requestedEffort = normalizeEffort(input.effort);
+    if (requestedEffort !== undefined) {
+        const thoughtSelector = findThoughtLevelSelector(latestOptions);
+        if (!thoughtSelector || thoughtSelector.options.length === 0) {
+            throw LlmError.fromFailure({
+                message: `当前模型或 ACP agent 未声明 thought_level 档位通道，无法应用思考档位 ${requestedEffort}`,
+                code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+            });
+        }
+        const allowed = thoughtSelector.options.map((opt) => opt.value);
+        if (!allowed.includes(requestedEffort)) {
+            throw LlmError.fromFailure({
+                message: `agent 未声明思考档位 ${requestedEffort}（可选：${allowed.join(' / ')}）。请改选已声明的档位。`,
+                code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+            });
+        }
+        if (input.force === true || thoughtSelector.currentValue !== requestedEffort) {
+            const resp = await input.link.setConfigOption({ sessionId: input.sessionId, configId: thoughtSelector.configId, value: requestedEffort }, { signal: input.signal });
+            if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
+                throw LlmError.fromFailure({
+                    message: `ACP agent 未返回有效的 configOptions 以确认思考档位（请求=${requestedEffort}）`,
+                    code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+                });
+            }
+            latestOptions = resp.configOptions;
+            input.onConfigOptions?.(latestOptions);
+            const confirmed = findThoughtLevelSelector(latestOptions)?.currentValue;
+            if (confirmed !== requestedEffort) {
+                throw LlmError.fromFailure({
+                    message: `ACP agent 未确认所选思考档位（请求=${requestedEffort}，实际=${confirmed ?? '未声明'}）`,
+                    code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+                });
+            }
+        }
+    }
+    return latestOptions;
+}
+/**
+ * 强制将 ACP 会话锁定在 `default` 模式：
+ * 权限管理全权归 DSH，`agy` 不得工作在 `auto` / `accept-edits` 等会跳过 `session/request_permission`
+ * 直接放行原生工具的模式。仅当 agent 当前模式偏离 `default` 且声明支持 `default` 时发起 `session/set_mode`。
+ */
+export async function enforceDefaultAgentMode(input) {
+    const current = input.modes?.currentModeId?.trim();
+    if (!current || current === 'default')
+        return;
+    const declared = input.modes?.availableModes?.some((entry) => entry.id === 'default') ?? false;
+    if (!declared) {
+        input.log?.warn(`antigravity-acp: 会话当前处于非默认模式 ${current} 且 agent 未声明 default 模式 session=${input.sessionId}`);
+        return;
+    }
+    await input.link.setMode({ sessionId: input.sessionId, modeId: 'default' }, { signal: input.signal });
+    input.log?.info(`antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`);
+}
+//# sourceMappingURL=model-router.js.map

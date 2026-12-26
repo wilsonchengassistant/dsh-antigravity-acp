@@ -3,6 +3,13 @@
 </p>
 <h1 align="center">Antigravity ACP for DeepSeek Harness</h1>
 
+> **This is a personal fork pinned to v2.5.2.** It keeps the original
+> “主账号（系统登录）” path so the plugin delegates to the system `agy` login
+> instead of storing a plugin-managed token. Upstream v2.6.0 removed that
+> account mode. Do not merge upstream main or accept the npm 2.7.0 update.
+> See [FORK.md](FORK.md) for why this fork exists, how it is built, and how
+> security fixes are backported.
+
 <p align="center">
   在 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 里使用 Google Antigravity 的模型，沿用 DSH 的工具、审批和沙箱。<br>
   可直接使用 <code>agy</code> 的登录状态，在 DSH 中切换个人账号、调整思考强度、查看剩余额度。

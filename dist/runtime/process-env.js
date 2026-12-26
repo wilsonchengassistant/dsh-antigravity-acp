@@ -1,0 +1,154 @@
+/**
+ * 统一的子进程最小环境变量构造（供 ACP server 与只读 agy CLI 共用）。
+ *
+ * - DSH subprocess 会合并 caller 传入的 env 到 scrubbed parent base 上，
+ *   因此这里只白名单转发系统必需键，不透传 DSH_* 内部键；
+ * - 隔离账号覆盖 HOME / ANTIGRAVITY_GEMINI_DIR / ANTIGRAVITY_APP_DATA_DIR / USERPROFILE 等变量（不碰 DBUS_SESSION_BUS_ADDRESS）；
+ * - 系统账号（未传 homeDir）显式下发 `undefined` 墓碑，防止宿主 shell 中残留的
+ *   `ANTIGRAVITY_GEMINI_DIR` / `ANTIGRAVITY_APP_DATA_DIR` / `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` / `SSH_CONNECTION` 泄漏进子进程；
+ * - 出网代理合并：显式配置优先，留空继承宿主代理，始终确保 loopback 绕过。
+ */
+import { appDataDirOf, geminiDirOf } from './agy-paths.js';
+import { ambientProxyEnv, buildProxyEnv } from './proxy.js';
+const FORWARD_SYSTEM_KEYS = [
+    'SystemRoot',
+    'SystemDrive',
+    'windir',
+    'ComSpec',
+    'PATHEXT',
+    'PATH',
+    'USERPROFILE',
+    'HOME',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'USERNAME',
+    'USER',
+    'USERDOMAIN',
+    'LOCALAPPDATA',
+    'APPDATA',
+    'TEMP',
+    'TMP',
+    'TMPDIR',
+];
+const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token';
+/**
+ * `agy 1.5.32+` 在 ACP `prepareTurnRequest` 中接入了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（见 docs/claims.md #68）：
+ * 下发 `100%` 可让上游 `ClampCheckpointConfigForModelInfo` 按当前模型自动裁剪至 `contextWindow - maxOutputTokens`
+ * （Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 / Orchestrator Argon 983,040），解除默认 512K 硬切。
+ */
+export const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = '100%';
+export function isolatedHomeEnv(homeDir, platform = process.platform) {
+    const env = {
+        HOME: homeDir,
+        ANTIGRAVITY_GEMINI_DIR: geminiDirOf(homeDir),
+        ANTIGRAVITY_APP_DATA_DIR: appDataDirOf(homeDir),
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    };
+    if (platform === 'win32') {
+        env.USERPROFILE = homeDir;
+        const match = /^([A-Za-z]:)(.*)$/.exec(homeDir);
+        if (match) {
+            env.HOMEDRIVE = match[1];
+            env.HOMEPATH = match[2];
+        }
+    }
+    return env;
+}
+export function buildSubprocessEnv(options = {}) {
+    const parent = options.parent ?? process.env;
+    const platform = options.platform ?? process.platform;
+    const env = {};
+    if (platform === 'win32') {
+        // Windows 环境变量名大小写无关（例如默认键名为 Path）；统一查找并规范化到标准键名，避免对象里出现重复大小写键。
+        const parentLower = new Map();
+        for (const [key, value] of Object.entries(parent)) {
+            if (value === undefined || value === '')
+                continue;
+            const lower = key.toLowerCase();
+            if (!parentLower.has(lower))
+                parentLower.set(lower, value);
+        }
+        for (const key of FORWARD_SYSTEM_KEYS) {
+            const exact = parent[key];
+            const value = exact !== undefined && exact !== '' ? exact : parentLower.get(key.toLowerCase());
+            if (value !== undefined && value !== '')
+                env[key] = value;
+        }
+    }
+    else {
+        for (const key of FORWARD_SYSTEM_KEYS) {
+            const value = parent[key];
+            if (value !== undefined && value !== '')
+                env[key] = value;
+        }
+    }
+    if (options.binaryDir) {
+        const pathPrefix = `${options.binaryDir}${platform === 'win32' ? ';' : ':'}`;
+        const parentPath = env.PATH ?? '';
+        env.PATH = parentPath.startsWith(pathPrefix) ? parentPath : `${pathPrefix}${parentPath}`;
+    }
+    if (options.tmpDir) {
+        env.TEMP = options.tmpDir;
+        env.TMP = options.tmpDir;
+        env.TMPDIR = options.tmpDir;
+    }
+    if (!env.SystemRoot && platform === 'win32') {
+        env.SystemRoot = 'C:\\Windows';
+    }
+    if (options.homeDir) {
+        Object.assign(env, isolatedHomeEnv(options.homeDir, platform));
+    }
+    else {
+        // 系统账号显式下发 undefined 墓碑，防止父进程 shell 中的隔离/SSH 环境变量泄漏进受管子进程。
+        env.ANTIGRAVITY_GEMINI_DIR = undefined;
+        env.ANTIGRAVITY_APP_DATA_DIR = undefined;
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = undefined;
+        env.SSH_CONNECTION = undefined;
+        env.SSH_CLIENT = undefined;
+        env.SSH_TTY = undefined;
+    }
+    if (options.forceFileTokenStorage) {
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
+    }
+    if (options.disableAutoUpdate) {
+        env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
+    }
+    const compactOverride = options.autoCompactOverride?.trim();
+    if (compactOverride) {
+        env.AGY_CLI_AUTO_COMPACT_OVERRIDE = compactOverride;
+    }
+    // DSH 集成禁用 agy 原生工具（搜索统一走 DSH MCP 工具），关闭内嵌 ripgrep 解压以减少冷启动 I/O。
+    env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP = 'true';
+    if (options.otel) {
+        const authHeader = options.otel.authHeader ?? DEFAULT_OTEL_AUTH_HEADER;
+        env.ANTIGRAVITY_OTEL_ENABLED = 'true';
+        env.ANTIGRAVITY_OTEL_TRACES_EXPORTER = 'otlp';
+        env.ANTIGRAVITY_OTEL_LOGS_EXPORTER = 'none';
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL = 'http/json';
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT = options.otel.endpoint;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE = 'true';
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION = 'none';
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS = `${authHeader}=${options.otel.token}`;
+        // 清理可能存在于父进程环境的高优先级信号级 TRACES 变量，避免覆盖通用级 loopback 配置。
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = undefined;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL = undefined;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE = undefined;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS = undefined;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT = undefined;
+        env.ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION = undefined;
+    }
+    const proxyEnv = (options.proxy ? buildProxyEnv(options.proxy) : undefined) ?? ambientProxyEnv(parent);
+    if (proxyEnv) {
+        for (const [key, value] of Object.entries(proxyEnv)) {
+            if (typeof value === 'string' && value !== '')
+                env[key] = value;
+        }
+    }
+    if (options.extraEnv) {
+        for (const [key, value] of Object.entries(options.extraEnv)) {
+            env[key] = value;
+        }
+    }
+    return env;
+}
+//# sourceMappingURL=process-env.js.map
