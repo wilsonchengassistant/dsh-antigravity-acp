@@ -15,7 +15,7 @@ const ACCOUNT_DISABLED_RE = /account has been disabled|disabled for (?:a )?viola
 export function extractVerificationUrl(text) {
     if (typeof text !== 'string' || text.length === 0 || text.length > MAX_VERIFICATION_TEXT)
         return undefined;
-    const unescaped = text.replace(/\\u0026/gi, '&').replace(/&amp;/gi, '&');
+    const unescaped = text.replace(/\\u0026|&amp;/gi, '&');
     if (!VERIFICATION_TEXT_RE.test(unescaped))
         return undefined;
     const matches = unescaped.match(VERIFICATION_URL_RE);
