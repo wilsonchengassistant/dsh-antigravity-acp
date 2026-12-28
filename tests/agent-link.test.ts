@@ -583,7 +583,30 @@ describe('launchAcpAgent', () => {
     expect(spec.env.PATH.toLowerCase().startsWith(spec.cwd.toLowerCase())).toBe(true)
     expect(spec.env.TEMP).toBe('D:\\tmp\\agy')
     expect(spec.env.TMP).toBe('D:\\tmp\\agy')
-    expect(spec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('100%')
+    expect(spec.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('256K')
+  })
+
+  it('把显式 autoCompactOverride 写入 AGY_CLI_AUTO_COMPACT_OVERRIDE', () => {
+    const specs: Array<{ env?: Record<string, string | undefined> }> = []
+    const subprocess = {
+      spawn: (spec: { env?: Record<string, string | undefined> }) => {
+        specs.push(spec)
+        return {
+          stdin: undefined,
+          stdout: undefined,
+          collected: {},
+          done: Promise.resolve({ exitCode: 0, signal: null }),
+          terminate: () => undefined,
+        }
+      },
+    }
+    launchAcpAgent(subprocess as never, {
+      executable: '/cache/agy_acp_server.exe',
+      tmpDir: '/tmp/agy-compact',
+      autoCompactOverride: '0.5M',
+    })
+    expect(specs).toHaveLength(1)
+    expect(specs[0]?.env?.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('0.5M')
   })
 
   it('officialAgentEnv 为 PyInstaller 强制写入可写 TEMP/TMP', () => {

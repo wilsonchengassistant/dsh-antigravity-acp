@@ -4,6 +4,14 @@
 
 记录源码与发布内容，不将本地构建、npm 发布和本机升级混为同一状态。日期采用 Asia/Hong_Kong。更早历史见 [Git 提交记录](https://github.com/KouzakiUmi/dsh-antigravity-acp/commits/main/)。
 
+## 2.5.2-wilson.3 · 2026-12-28（设置页可调 Antigravity 自动压缩阈值，默认 256K）
+
+- **新增：`autoCompactOverride` 热更新设置**（[src/settings.ts](../src/settings.ts)、[src/runtime/process-env.ts](../src/runtime/process-env.ts)、[src/runtime/acp-runtime.ts](../src/runtime/acp-runtime.ts)、[src/index.ts](../src/index.ts)、[src/client/settings/AdvancedTab.tsx](../src/client/settings/AdvancedTab.tsx)、[src/client/hooks.ts](../src/client/hooks.ts)、[locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json)）：
+  - 在「设置 → Antigravity ACP → 连接与高级」新增自动压缩设置，以 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 传给受管 `agy acp` 进程；默认 `256K`，支持 token 数（`700000`）、K/M 简写（`800K`、`0.5M`）或百分比（`80%`）。
+  - 保存后优雅回收旧共享 ACP 进程，下一回合按新阈值启动；输入格式在客户端校验，无效值不会提交。
+  - 文档补充该字段，并将默认值从旧的内置 `100%` 更新为 `256K`。
+- **验证**：`npm run check` 通过（27 套件，378 passed / 4 skipped）；补充了 schema 默认/热更新、子进程环境、runtime 重启与 UI 校验/保存回归测试。
+
 ## 2.5.2 · 2026-12-24（识别 `dsh-live-compact` 检查点、完善长工具续轮冷重放预算裁剪与同步 `agy 1.6.4` 基线）
 
 - **修复：识别 `dsh-live-compact` 检查点并防止复用误判 `AGY_SESSION_UNRECOVERABLE`（PR #41）**（[src/session/transcript.ts](../src/session/transcript.ts)、[src/session/session-reuse.ts](../src/session/session-reuse.ts)）：

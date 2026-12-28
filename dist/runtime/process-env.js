@@ -33,10 +33,12 @@ const FORWARD_SYSTEM_KEYS = [
 const DEFAULT_OTEL_AUTH_HEADER = 'x-agy-otel-token';
 /**
  * `agy 1.5.32+` 在 ACP `prepareTurnRequest` 中接入了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（见 docs/claims.md #68）：
- * 下发 `100%` 可让上游 `ClampCheckpointConfigForModelInfo` 按当前模型自动裁剪至 `contextWindow - maxOutputTokens`
- * （Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 / Orchestrator Argon 983,040），解除默认 512K 硬切。
+ * 支持 token 数、K/M 简写或百分比（如 `700000` / `800K` / `80%`）。插件默认下发 `256K`，
+ * 可在设置页「连接与高级」中修改；下发 `100%` 时上游 `ClampCheckpointConfigForModelInfo` 会按当前模型
+ * 自动裁剪至 `contextWindow - maxOutputTokens`（Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 /
+ * Orchestrator Argon 983,040），解除默认 512K 硬切。
  */
-export const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = '100%';
+export const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = '256K';
 export function isolatedHomeEnv(homeDir, platform = process.platform) {
     const env = {
         HOME: homeDir,

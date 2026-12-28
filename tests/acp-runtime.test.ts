@@ -607,4 +607,45 @@ describe('AcpRuntimeManager', () => {
       await manager.dispose()
     }
   })
+
+  it('retires the shared ACP runtime and relaunches with the new autoCompactOverride env', async () => {
+    const { dir, fakeBin } = makeFakeBinary()
+    const harness = createFakeSubprocessHarness()
+    let autoCompactOverride: string | undefined
+
+    const manager = new AcpRuntimeManager({
+      subprocess: harness.subprocess,
+      readConfig: () => ({
+        agyCliPath: fakeBin,
+        ...(autoCompactOverride === undefined ? {} : { autoCompactOverride }),
+      }),
+      resolveAccount: () => systemAccount('acc-compact', dir, 1),
+      disableManagedAgent: true,
+      disableIsolatedCliSettings: true,
+      checkLowIntegrity: async () => false,
+    })
+
+    try {
+      const p0 = manager.getLink({})
+      const proc0 = await harness.waitForSpawn(0)
+      await proc0.initRequested
+      proc0.replyInitialize()
+      const link0 = await p0
+      expect(proc0.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('256K')
+
+      autoCompactOverride = '800K'
+      await manager.retireIfRuntimeConfigChanged()
+      expect(proc0.terminated).toBe(true)
+
+      const p1 = manager.getLink({})
+      const proc1 = await harness.waitForSpawn(1)
+      await proc1.initRequested
+      proc1.replyInitialize()
+      const link1 = await p1
+      expect(link1).not.toBe(link0)
+      expect(proc1.env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe('800K')
+    } finally {
+      await manager.dispose()
+    }
+  })
 })

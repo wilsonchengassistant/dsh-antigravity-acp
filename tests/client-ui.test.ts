@@ -11,6 +11,7 @@ import { CLIENT_LOCALE_EN, CLIENT_LOCALE_ZH, createStaticTranslator } from '../s
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike } from '../src/client/quota-view.js'
 import { type ClientContextLike, createAntigravityClientApi, INSTALL_CLI_TIMEOUT_MS } from '../src/client/remote.js'
+import { isValidAutoCompactOverride } from '../src/client/settings/AdvancedTab.js'
 import { AntigravitySettingsCard } from '../src/client/settings/SettingsCard.js'
 import { AGY_CLI_DOWNLOAD_TIMEOUT_MS, AGY_CLI_INSTALL_TIMEOUT_MS } from '../src/runtime/agy-cli-install.js'
 import {
@@ -145,6 +146,76 @@ describe('Web Client UI (happy-dom + dsh-provider-ui v1.2.3)', () => {
     const tEn = createStaticTranslator('en')
     expect(tEn('quota.remainingCount', { n: 12 })).toBe('12 remaining')
     expect(tEn('advanced.storage.readFailed')).toBe('Failed to read stats')
+  })
+
+  it('isValidAutoCompactOverride accepts token counts, K/M shorthand and percentages only', () => {
+    for (const valid of ['256K', '256k', '800K', '0.5M', '0.5m', '700000', '80%', '1.5%', ' 800K ']) {
+      expect(isValidAutoCompactOverride(valid), valid).toBe(true)
+    }
+    for (const invalid of ['', '   ', '0', '0K', '0%', '-1', '12X', '800 K', '1.2.3M', '1M%', '.5M', '1e6', '100%%']) {
+      expect(isValidAutoCompactOverride(invalid), invalid).toBe(false)
+    }
+  })
+
+  it('AdvancedTab exposes the autoCompactOverride default, rejects invalid formats and saves a changed valid value', async () => {
+    const settings = createFakeSettingsRemote({ autoCompactOverride: '256K' })
+    const face = {
+      readQuota: async () => makeQuota(),
+      listModels: async () => ({ status: 'ok' as const, models: [] }),
+      listAccounts: async () => makeAccounts(),
+      getStorageStats: async () => ({ status: 'ok' as const, count: 0, totalSize: '0 B' }),
+    }
+    const api = createAntigravityClientApi({
+      remote: settings.remote,
+      get: (name) => (name === 'remote:antigravity' ? face : undefined),
+    })
+
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote: settings.remote, api }),
+      ),
+    )
+    try {
+      await mounted.flush(40)
+      const advTab =
+        [...mounted.container.querySelectorAll('button')].find((b) => b.textContent?.includes('连接与高级')) ?? null
+      await clickElement(advTab)
+      await mounted.flush(30)
+
+      const input = mounted.container.querySelector<HTMLInputElement>('input[aria-label*="autoCompactOverride"]')
+      expect(input).not.toBeNull()
+      expect(input?.getAttribute('aria-label')).toBe(CLIENT_LOCALE_ZH['advanced.autoCompactOverride.label'])
+      expect(input?.value).toBe('256K')
+      expect(mounted.container.textContent).toContain('默认 256K')
+      expect(mounted.container.textContent).toContain('AGY_CLI_AUTO_COMPACT_OVERRIDE')
+
+      await setInputValue(input, ' 12X ')
+      await mounted.flush(20)
+      const warnNote = mounted.container.querySelector('.dp2-settings-row-note[data-tone="warn"]')
+      expect(warnNote?.textContent).toBe(CLIENT_LOCALE_ZH['advanced.autoCompactOverride.invalid'])
+      const saveBtn =
+        [...mounted.container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          b.textContent?.includes('保存高级配置'),
+        ) ?? null
+      expect(saveBtn).not.toBeNull()
+      await clickElement(saveBtn)
+      await mounted.flush(20)
+      expect(settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'autoCompactOverride'))).toBe(false)
+
+      await setInputValue(input, ' 0.5M ')
+      await mounted.flush(20)
+      expect(mounted.container.querySelector('.dp2-settings-row-note[data-tone="warn"]')).toBeNull()
+      await clickElement(saveBtn)
+      await mounted.flush(40)
+      expect(
+        settings.mutations.some((m) => m.ops.some((op) => op.path[0] === 'autoCompactOverride' && op.value === '0.5M')),
+      ).toBe(true)
+      expect(input?.value).toBe('0.5M')
+    } finally {
+      await mounted.unmount()
+    }
   })
 
   it('AgYQuotaPill renders percentage and 1.5.29 count-based buckets, preserves stale data on error, and reacts to showComposerQuota + out-of-order describe', async () => {

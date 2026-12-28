@@ -15,6 +15,7 @@ export const LIVE_SETTING_KEYS = [
     'idleRecycleMs',
     'showComposerQuota',
     'enableNativeImageGeneration',
+    'autoCompactOverride',
 ];
 function readSetting(value) {
     if (value !== null &&
@@ -53,6 +54,9 @@ export function liveHostConfig(config) {
         get enableNativeImageGeneration() {
             return readSetting(config.enableNativeImageGeneration);
         },
+        get autoCompactOverride() {
+            return readSetting(config.autoCompactOverride);
+        },
     };
 }
 export const Config = Schema.object({
@@ -88,5 +92,9 @@ export const Config = Schema.object({
         .default(false)
         .volatile()
         .description('允许模型调用 agy 内置 Nano Banana（generate_image）生图；关闭时完全剔除并拒绝（需 agy >= 1.5.27）'),
+    autoCompactOverride: Schema.string()
+        .default('256K')
+        .volatile()
+        .description('受管 agy acp 的自动压缩阈值（AGY_CLI_AUTO_COMPACT_OVERRIDE）；默认 256K，接受 token 数、K/M 简写或百分比'),
 });
 //# sourceMappingURL=settings.js.map

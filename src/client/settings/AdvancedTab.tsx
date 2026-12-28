@@ -25,6 +25,7 @@ export interface AdvancedSettingsDraft {
   resumeSessions: boolean
   showComposerQuota: boolean
   enableNativeImageGeneration: boolean
+  autoCompactOverride: string
   idleRecycleMs: string
   cancelGraceMs: string
 }
@@ -44,6 +45,7 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     resumeSessions: value?.resumeSessions !== false,
     showComposerQuota: value?.showComposerQuota !== false,
     enableNativeImageGeneration: value?.enableNativeImageGeneration === true,
+    autoCompactOverride: typeof value?.autoCompactOverride === 'string' ? value.autoCompactOverride : '256K',
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
   }
@@ -56,6 +58,7 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     a.resumeSessions === b.resumeSessions &&
     a.showComposerQuota === b.showComposerQuota &&
     a.enableNativeImageGeneration === b.enableNativeImageGeneration &&
+    a.autoCompactOverride.trim() === b.autoCompactOverride.trim() &&
     a.idleRecycleMs.trim() === b.idleRecycleMs.trim() &&
     a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
   )
@@ -67,6 +70,16 @@ export function parseBoundedInt(raw: string, min: number, max: number): number |
   const num = Number.parseInt(trimmed, 10)
   if (!Number.isSafeInteger(num) || num < min || num > max) return undefined
   return num
+}
+
+/** `AGY_CLI_AUTO_COMPACT_OVERRIDE` accepts a positive integer token count, K/M shorthand or a percentage. */
+export function isValidAutoCompactOverride(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return false
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10) > 0
+  const match = /^(\d+(?:\.\d+)?)([kKmM%])$/.exec(trimmed)
+  if (!match) return false
+  return Number.parseFloat(match[1] as string) > 0
 }
 
 export function AdvancedTab({
@@ -86,6 +99,7 @@ export function AdvancedTab({
 }) {
   const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 3_600_000) !== undefined
   const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 60_000) !== undefined
+  const autoCompactValid = isValidAutoCompactOverride(draft.autoCompactOverride)
   const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
   const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
   const storageLoadedRef = React.useRef(false)
@@ -238,6 +252,28 @@ export function AdvancedTab({
               checked={draft.enableNativeImageGeneration}
               disabled={disabled}
               onChange={(checked) => onChange({ ...draft, enableNativeImageGeneration: checked })}
+            />
+          }
+        />
+      </SettingsGroup>
+
+      <SettingsGroup title={t('advanced.group.compaction')}>
+        <SettingsRow
+          title={t('advanced.autoCompactOverride.label')}
+          description={t('advanced.autoCompactOverride.desc')}
+          note={!autoCompactValid ? t('advanced.autoCompactOverride.invalid') : undefined}
+          noteTone="warn"
+          disabled={disabled}
+          controlWidth="wide"
+          control={
+            <TextInput
+              type="text"
+              aria-label={t('advanced.autoCompactOverride.label')}
+              disabled={disabled}
+              placeholder={t('advanced.autoCompactOverride.placeholder')}
+              aria-invalid={!autoCompactValid}
+              value={draft.autoCompactOverride}
+              onChange={(e) => onChange({ ...draft, autoCompactOverride: e.target.value })}
             />
           }
         />

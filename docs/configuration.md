@@ -2,7 +2,7 @@
 
 [返回主页](../README.md) · [使用与排障](reference.md) · [开发与验证](development.md)
 
-以下以 [`src/settings.ts`](../src/settings.ts) 的 `Config` 为唯一来源。字段位于 `llm-antigravity-acp` 插件配置根级。设置页提供「账号」「模型」「连接与高级」三页，可直接在线编辑 `hiddenModels` 及全部可热更新字段（`proxyUrl`、`agyCliPath`、`resumeSessions`、`showComposerQuota`、`enableNativeImageGeneration`、`idleRecycleMs`、`cancelGraceMs`）；其余启动期静态字段在配置文件中维护。
+以下以 [`src/settings.ts`](../src/settings.ts) 的 `Config` 为唯一来源。字段位于 `llm-antigravity-acp` 插件配置根级。设置页提供「账号」「模型」「连接与高级」三页，可直接在线编辑 `hiddenModels` 及全部可热更新字段（`proxyUrl`、`agyCliPath`、`resumeSessions`、`showComposerQuota`、`enableNativeImageGeneration`、`autoCompactOverride`、`idleRecycleMs`、`cancelGraceMs`）；其余启动期静态字段在配置文件中维护。
 
 ## 配置清单
 
@@ -14,6 +14,7 @@
 | `resumeSessions` | `true` | 是 | 跨进程通过 `session/resume` 接回原 ACP 会话；映射存于 `$DSH_HOME/cache/antigravity-acp/sessions.json`（格式 v3）。 |
 | `showComposerQuota` | `true` | 是 | 在对话输入框右侧显示 Antigravity 额度药丸；关闭后隐藏药丸并停止其 5 分钟后台定时轮询（不影响设置页账号卡片及外部插件读取额度）。 |
 | `enableNativeImageGeneration` | `false` | 是 | 允许模型按需调用 `agy` 内置 Nano Banana（`generate_image`）生成或编辑图片；关闭时完全剔除并拒绝，开启后通过 `PreToolUse` (`force_ask`) 与路径守卫严格限制 `ImageName` 与 `ImagePaths`（最多 3 张，仅限当前工作区或本会话 `brain` 媒体目录），需 `agy >= 1.5.27`。 |
+| `autoCompactOverride` | `256K` | 是 | 以 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 传给受管 `agy acp` 进程的自动压缩阈值；接受 token 数（如 `700000`）、K/M 简写（如 `800K`、`0.5M`）或百分比（如 `80%`）。 |
 | `cancelGraceMs` | `30000` | 是 | 用户取消后等待 agent 确认停止的上限（毫秒）；`0` 表示立即回收进程。 |
 | `idleRecycleMs` | `900000` | 是 | 空闲共享 ACP 进程保留时长（毫秒，默认 15 分钟）；超时回收，下次按 `session/resume` 接回。`0` 表示不回收。 |
 | `extraArgs` | `[]` | 否 | 传给 `agy acp` 的额外命令行参数。 |

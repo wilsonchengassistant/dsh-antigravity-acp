@@ -38,6 +38,7 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(live.resumeSessions).toBe(true)
     expect(live.showComposerQuota).toBe(true)
     expect(live.enableNativeImageGeneration).toBe(false)
+    expect(live.autoCompactOverride).toBe('256K')
 
     const next = Config({
       hiddenModels: ['model-b'],
@@ -61,6 +62,18 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('cliCreditsEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('agentMode')
+  })
+
+  it('autoCompactOverride defaults to 256K for missing legacy config and is live/volatile', () => {
+    const legacy = Config({})
+    expect(isVolatile(legacy.autoCompactOverride)).toBe(true)
+    expect(LIVE_SETTING_KEYS).toContain('autoCompactOverride')
+    const live = liveHostConfig(legacy)
+    expect(live.autoCompactOverride).toBe('256K')
+
+    const next = Config({ autoCompactOverride: '800K' })
+    updateVolatile(legacy.autoCompactOverride, next.autoCompactOverride)
+    expect(live.autoCompactOverride).toBe('800K')
   })
 
   it('canonicalHiddenModels trims, deduplicates and sorts stably', () => {

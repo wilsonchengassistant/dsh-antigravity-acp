@@ -3,7 +3,7 @@ import type { ResolvedAccount } from '../accounts/types.js';
 import type { AgentLinkHandlers } from '../protocol/agent-link.js';
 import { AGY_CLIENT_CAPABILITIES, AgentLink } from '../protocol/agent-link.js';
 import type { AntigravityHostConfig } from '../settings.js';
-import type { SubprocessOtelEnvConfig } from './process-env.js';
+import { type SubprocessOtelEnvConfig } from './process-env.js';
 export { AGY_CLIENT_CAPABILITIES };
 export interface AcpRuntimeLog {
     info(message: string): void;
@@ -40,7 +40,7 @@ export declare class AcpRuntimeManager implements AsyncDisposable {
      * 退位属于 `accountId` 的当前/在途启动进程，并真正等待全部空闲及正在回收中的该账号进程退出。
      */
     retireForAccount(accountId: string): Promise<void>;
-    /** 热修改 `proxyUrl` 或托管工具开关后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
+    /** 热修改 `proxyUrl`、托管工具开关或自动压缩阈值后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
     retireIfRuntimeConfigChanged(): Promise<void>;
     /** 热修改 `proxyUrl` 后调用（兼容别名，等价于 `retireIfRuntimeConfigChanged`）。 */
     retireIfProxyChanged(): Promise<void>;

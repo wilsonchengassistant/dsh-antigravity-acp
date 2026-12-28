@@ -24,6 +24,7 @@ import {
 import {
   type AdvancedSettingsDraft,
   extractAdvancedSettings,
+  isValidAutoCompactOverride,
   parseBoundedInt,
   sameAdvancedSettings,
 } from './settings/AdvancedTab.js'
@@ -502,7 +503,8 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
 
   const idleParsed = parseBoundedInt(advDraft.idleRecycleMs, 0, 3_600_000)
   const graceParsed = parseBoundedInt(advDraft.cancelGraceMs, 0, 60_000)
-  const advValid = idleParsed !== undefined && graceParsed !== undefined
+  const autoCompactValid = isValidAutoCompactOverride(advDraft.autoCompactOverride)
+  const advValid = idleParsed !== undefined && graceParsed !== undefined && autoCompactValid
   const advDirty = !sameAdvancedSettings(advDraft, advBaseline)
 
   const saveAdvanced = React.useCallback(() => {
@@ -526,6 +528,9 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
     if (advDraft.enableNativeImageGeneration !== advBaseline.enableNativeImageGeneration) {
       ops.push({ op: 'set', path: ['enableNativeImageGeneration'], value: advDraft.enableNativeImageGeneration })
     }
+    if (advDraft.autoCompactOverride.trim() !== advBaseline.autoCompactOverride.trim()) {
+      ops.push({ op: 'set', path: ['autoCompactOverride'], value: advDraft.autoCompactOverride.trim() })
+    }
     if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
       ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
     }
@@ -540,6 +545,7 @@ export function useAntigravitySettings(remote: ClientContextLike['remote'], api:
       resumeSessions: advDraft.resumeSessions,
       showComposerQuota: advDraft.showComposerQuota,
       enableNativeImageGeneration: advDraft.enableNativeImageGeneration,
+      autoCompactOverride: advDraft.autoCompactOverride.trim(),
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
     }

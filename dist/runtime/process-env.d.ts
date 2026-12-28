@@ -1,10 +1,12 @@
 import type { ProxySettings } from './proxy.js';
 /**
  * `agy 1.5.32+` 在 ACP `prepareTurnRequest` 中接入了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（见 docs/claims.md #68）：
- * 下发 `100%` 可让上游 `ClampCheckpointConfigForModelInfo` 按当前模型自动裁剪至 `contextWindow - maxOutputTokens`
- * （Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 / Orchestrator Argon 983,040），解除默认 512K 硬切。
+ * 支持 token 数、K/M 简写或百分比（如 `700000` / `800K` / `80%`）。插件默认下发 `256K`，
+ * 可在设置页「连接与高级」中修改；下发 `100%` 时上游 `ClampCheckpointConfigForModelInfo` 会按当前模型
+ * 自动裁剪至 `contextWindow - maxOutputTokens`（Gemini 4 系列 786,432 / Claude 5.5 系列 872,000 /
+ * Orchestrator Argon 983,040），解除默认 512K 硬切。
  */
-export declare const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = "100%";
+export declare const DEFAULT_ACP_AUTO_COMPACT_OVERRIDE = "256K";
 /** 结构兼容 `OtelBridgeConfig`，避免 `runtime -> bridge` 反向依赖。 */
 export interface SubprocessOtelEnvConfig {
     readonly endpoint: string;
@@ -23,7 +25,7 @@ export interface SubprocessEnvOptions {
     forceFileTokenStorage?: boolean;
     /** 可选：关闭官方 CLI 后台自动更新检查（全平台生效）。 */
     disableAutoUpdate?: boolean;
-    /** 可选：覆写 `agy acp` 1.5.32+ 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（如 `'100%'`）。 */
+    /** 可选：覆写 `agy acp` 1.5.32+ 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（如 `'256K'` / `'800K'` / `'80%'`）。 */
     autoCompactOverride?: string | undefined;
     /** 可选：显式代理配置；未传时继承 parent 中的代理环境。 */
     proxy?: ProxySettings | undefined;

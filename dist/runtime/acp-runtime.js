@@ -17,6 +17,7 @@ import { AGY_BINARY_ERROR, createRuntimeDirectory, ensureAgentBinary, releaseRun
 import { ensureManagedCustomAgent } from './custom-agent.js';
 import { describeLowIntegrity, isLowIntegrityTarget, runIcacls } from './integrity.js';
 import { ensureIsolatedCliSettings, readCliDirOverrides } from './isolated-cli-settings.js';
+import { DEFAULT_ACP_AUTO_COMPACT_OVERRIDE } from './process-env.js';
 import { ProxyConfigError, resolveProxy } from './proxy.js';
 import { redactSensitiveText } from './redact.js';
 export { AGY_CLIENT_CAPABILITIES };
@@ -98,18 +99,20 @@ export class AcpRuntimeManager {
         const account = this.#options.resolveAccount();
         const proxyKey = this.#currentProxyKey();
         const nativeImageGen = this.#currentNativeImageGen();
-        // 1. 当前链路与账号、代理及托管工具配置均一致且存活：直接复用并补齐调用方回调。
+        const autoCompactOverride = this.#currentAutoCompactOverride();
+        // 1. 当前链路与账号、代理、托管工具及自动压缩阈值配置均一致且存活：直接复用并补齐调用方回调。
         if (this.#current &&
             !this.#current.link.closed &&
             this.#current.accountId === account.id &&
             this.#current.accountRevision === account.revision &&
             this.#current.proxyKey === proxyKey &&
-            this.#current.nativeImageGen === nativeImageGen) {
+            this.#current.nativeImageGen === nativeImageGen &&
+            this.#current.autoCompactOverride === autoCompactOverride) {
             this.#current.link.setHandlers(handlers);
             return this.#current.link;
         }
-        // 2. 已有同一 `(accountId, revision, proxyKey, nativeImageGen)` 的在途启动：共享等待，单方取消不误伤他人。
-        const existingInflight = this.#findInflight(account.id, account.revision, proxyKey, nativeImageGen);
+        // 2. 已有同一 `(accountId, revision, proxyKey, nativeImageGen, autoCompactOverride)` 的在途启动：共享等待，单方取消不误伤他人。
+        const existingInflight = this.#findInflight(account.id, account.revision, proxyKey, nativeImageGen, autoCompactOverride);
         if (existingInflight) {
             const managed = await this.#awaitInflight(existingInflight, signal);
             if (this.#disposed) {
@@ -130,13 +133,14 @@ export class AcpRuntimeManager {
             accountRevision: account.revision,
             proxyKey,
             nativeImageGen,
+            autoCompactOverride,
             abort,
             waiters: 0,
             settled: false,
             handedOff: false,
             promise: Promise.resolve(undefined),
         };
-        const promise = this.#launch(handlers, account, proxyKey, nativeImageGen, abort.signal).then(async (managed) => {
+        const promise = this.#launch(handlers, account, proxyKey, nativeImageGen, autoCompactOverride, abort.signal).then(async (managed) => {
             inflight.settled = true;
             if (this.#disposed || abort.signal.aborted) {
                 await this.#recycleManaged(managed).catch(() => undefined);
@@ -148,6 +152,7 @@ export class AcpRuntimeManager {
             const latest = this.#options.resolveAccount();
             const latestProxyKey = this.#currentProxyKey();
             const latestNativeImageGen = this.#currentNativeImageGen();
+            const latestAutoCompactOverride = this.#currentAutoCompactOverride();
             if (this.#disposed) {
                 await this.#recycleManaged(managed).catch(() => undefined);
                 throw LlmError.fromFailure({ message: 'Antigravity ACP 插件已卸载', code: AGY_LINK_ERROR.LINK_CLOSED });
@@ -155,7 +160,8 @@ export class AcpRuntimeManager {
             if (latest.id === managed.accountId &&
                 latest.revision === managed.accountRevision &&
                 latestProxyKey === managed.proxyKey &&
-                latestNativeImageGen === managed.nativeImageGen) {
+                latestNativeImageGen === managed.nativeImageGen &&
+                latestAutoCompactOverride === managed.autoCompactOverride) {
                 if (this.#current && this.#current !== managed)
                     this.#retireCurrent();
                 this.#current = managed;
@@ -234,13 +240,16 @@ export class AcpRuntimeManager {
             }
         }
     }
-    /** 热修改 `proxyUrl` 或托管工具开关后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
+    /** 热修改 `proxyUrl`、托管工具开关或自动压缩阈值后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
     async retireIfRuntimeConfigChanged() {
         if (!this.#current)
             return;
         const proxyKey = this.#currentProxyKey();
         const nativeImageGen = this.#currentNativeImageGen();
-        if (this.#current.proxyKey !== proxyKey || this.#current.nativeImageGen !== nativeImageGen) {
+        const autoCompactOverride = this.#currentAutoCompactOverride();
+        if (this.#current.proxyKey !== proxyKey ||
+            this.#current.nativeImageGen !== nativeImageGen ||
+            this.#current.autoCompactOverride !== autoCompactOverride) {
             this.#retireCurrent(false);
             await this.drainRetired();
         }
@@ -341,14 +350,15 @@ export class AcpRuntimeManager {
         }
     }
     /* ── 内部方法 ────────────────────────────────────────────────────── */
-    #findInflight(accountId, accountRevision, proxyKey, nativeImageGen) {
+    #findInflight(accountId, accountRevision, proxyKey, nativeImageGen, autoCompactOverride) {
         for (const entry of this.#inflights) {
             if (!entry.settled &&
                 !entry.abort.signal.aborted &&
                 entry.accountId === accountId &&
                 entry.accountRevision === accountRevision &&
                 entry.proxyKey === proxyKey &&
-                entry.nativeImageGen === nativeImageGen) {
+                entry.nativeImageGen === nativeImageGen &&
+                entry.autoCompactOverride === autoCompactOverride) {
                 return entry;
             }
         }
@@ -410,7 +420,7 @@ export class AcpRuntimeManager {
         this.#recycling.set(managed.link, { accountId: managed.accountId, promise });
         return promise;
     }
-    async #launch(handlers, account, proxyKey, nativeImageGen, launchSignal) {
+    async #launch(handlers, account, proxyKey, nativeImageGen, autoCompactOverride, launchSignal) {
         const config = this.#options.readConfig();
         const tx = new LaunchTransaction();
         const onLaunchAbort = () => {
@@ -502,6 +512,7 @@ export class AcpRuntimeManager {
                 extraArgs,
                 tmpDir: tx.directory.tmpDir,
                 proxy,
+                autoCompactOverride,
                 ...(otel ? { otel } : {}),
                 ...(account.dir ? { homeDir: account.dir } : {}),
             });
@@ -534,6 +545,7 @@ export class AcpRuntimeManager {
                 accountRevision: account.revision,
                 proxyKey,
                 nativeImageGen,
+                autoCompactOverride,
             };
         }
         catch (error) {
@@ -557,6 +569,9 @@ export class AcpRuntimeManager {
     }
     #currentNativeImageGen() {
         return this.#options.readConfig().enableNativeImageGeneration === true;
+    }
+    #currentAutoCompactOverride() {
+        return (this.#options.readConfig().autoCompactOverride ?? '').trim() || DEFAULT_ACP_AUTO_COMPACT_OVERRIDE;
     }
     #resolveProxyOrThrow(config) {
         try {

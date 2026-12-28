@@ -249,7 +249,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       catalog.clearCliModels()
       notifyCatalogChanged()
     }
-    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'enableNativeImageGeneration')) {
+    if (
+      paths.some(
+        (path) =>
+          path[0] === 'proxyUrl' || path[0] === 'enableNativeImageGeneration' || path[0] === 'autoCompactOverride',
+      )
+    ) {
       void runtime.retireIfRuntimeConfigChanged().catch(() => undefined)
     }
     if (paths.some((path) => path[0] === 'idleRecycleMs')) {

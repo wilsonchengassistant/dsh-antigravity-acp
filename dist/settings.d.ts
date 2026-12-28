@@ -34,8 +34,10 @@ export interface AntigravityHostConfig {
     showComposerQuota?: boolean;
     /** 允许模型调用 agy 内置 Nano Banana（`generate_image`）生图（默认关闭；开启后经 PreToolUse 严格校验路径边界，需 agy >= 1.5.27）。 */
     enableNativeImageGeneration?: boolean;
+    /** 受管 `agy acp` 的自动压缩阈值（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）；默认 256K，接受 token 数、K/M 简写或百分比。 */
+    autoCompactOverride?: string;
 }
-export declare const LIVE_SETTING_KEYS: readonly ["hiddenModels", "agyCliPath", "proxyUrl", "resumeSessions", "cancelGraceMs", "idleRecycleMs", "showComposerQuota", "enableNativeImageGeneration"];
+export declare const LIVE_SETTING_KEYS: readonly ["hiddenModels", "agyCliPath", "proxyUrl", "resumeSessions", "cancelGraceMs", "idleRecycleMs", "showComposerQuota", "enableNativeImageGeneration", "autoCompactOverride"];
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number];
 export type AntigravityPluginConfig = Omit<AntigravityHostConfig, LiveSettingKey> & {
     [K in LiveSettingKey]?: AntigravityHostConfig[K] | Volatile<AntigravityHostConfig[K]>;
@@ -56,6 +58,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     idleRecycleMs: Schema<number, number, "volatile-defined">;
     showComposerQuota: Schema<boolean, boolean, "volatile-defined">;
     enableNativeImageGeneration: Schema<boolean, boolean, "volatile-defined">;
+    autoCompactOverride: Schema<string, string, "volatile-defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     hiddenModels: Schema<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
     agyCliPath: Schema<string, string, "volatile">;
@@ -70,4 +73,5 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     idleRecycleMs: Schema<number, number, "volatile-defined">;
     showComposerQuota: Schema<boolean, boolean, "volatile-defined">;
     enableNativeImageGeneration: Schema<boolean, boolean, "volatile-defined">;
+    autoCompactOverride: Schema<string, string, "volatile-defined">;
 }>>, "plain">;

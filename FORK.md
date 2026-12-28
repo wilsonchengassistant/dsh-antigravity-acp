@@ -63,5 +63,5 @@ locked runtime dependencies, and the repository had no published Security
 Advisories. PR #48's linked undici release notes independently document the
 security fixes, so undici was upgraded regardless.
 
-Current fork release: **v2.5.2-wilson.2**. Re-audit upstream after 2026-12-26.
+Current fork release: **v2.5.2-wilson.3**. Re-audit upstream after 2026-12-26.
 Never merge the v2.6+ account-model commits.

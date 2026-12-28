@@ -2416,6 +2416,7 @@ window.__ModuleLoader__.load({
 			"advanced.hint": "These settings hot-reload immediately on save (no DSH restart required).",
 			"advanced.group.connection": "Connection & CLI",
 			"advanced.group.behavior": "Sessions & UI",
+			"advanced.group.compaction": "Auto-compaction",
 			"advanced.group.timeouts": "Recycle & cancel grace",
 			"advanced.proxyUrl.label": "Outbound proxy URL",
 			"advanced.proxyUrl.placeholder": "http://127.0.0.1:7890 (empty inherits host proxy)",
@@ -2428,6 +2429,10 @@ window.__ModuleLoader__.load({
 			"advanced.showComposerQuota.desc": "Hides the Antigravity quota pill next to the composer and stops its 5-minute background polling.",
 			"advanced.enableNativeImageGeneration.label": "Enable built-in Nano Banana image generation (enableNativeImageGeneration)",
 			"advanced.enableNativeImageGeneration.desc": "Allows calling agy's native generate_image tool with strict path guards; disabled by default (requires agy >= 1.5.27).",
+			"advanced.autoCompactOverride.label": "Auto-compact threshold (autoCompactOverride)",
+			"advanced.autoCompactOverride.placeholder": "256K (default)",
+			"advanced.autoCompactOverride.desc": "Default 256K. Passed as AGY_CLI_AUTO_COMPACT_OVERRIDE to the managed agy acp process; accepts a token count (e.g. 700000), K/M shorthand (e.g. 800K, 0.5M), or a percentage (e.g. 80%).",
+			"advanced.autoCompactOverride.invalid": "Enter a positive token count (e.g. 700000), K/M shorthand (e.g. 800K, 0.5M), or a percentage (e.g. 80%). Empty is not allowed; the effective default is 256K.",
 			"advanced.idleRecycleMs.label": "Idle recycle timeout (ms)",
 			"advanced.idleRecycleMs.desc": "Default 900000 (15 min), range 0–3600000; 0 disables recycling.",
 			"advanced.cancelGraceMs.label": "Cancel grace period (ms)",
@@ -2565,6 +2570,7 @@ window.__ModuleLoader__.load({
 			"advanced.hint": "以下配置支持热更新，保存后立即生效（无需重启 DSH）。",
 			"advanced.group.connection": "连接与 CLI",
 			"advanced.group.behavior": "会话与界面",
+			"advanced.group.compaction": "自动压缩",
 			"advanced.group.timeouts": "回收与取消宽限",
 			"advanced.proxyUrl.label": "出网代理地址",
 			"advanced.proxyUrl.placeholder": "http://127.0.0.1:7890（留空继承宿主代理）",
@@ -2577,6 +2583,10 @@ window.__ModuleLoader__.load({
 			"advanced.showComposerQuota.desc": "关闭后隐藏对话输入框旁的 Antigravity 额度标签，并停止其 5 分钟后台定时轮询。",
 			"advanced.enableNativeImageGeneration.label": "启用内置 Nano Banana 生图（enableNativeImageGeneration）",
 			"advanced.enableNativeImageGeneration.desc": "允许模型调用 agy 原生 generate_image 生成/编辑图片；关闭时完全剔除并拒绝（需 agy >= 1.5.27）。",
+			"advanced.autoCompactOverride.label": "自动压缩阈值（autoCompactOverride）",
+			"advanced.autoCompactOverride.placeholder": "256K（默认）",
+			"advanced.autoCompactOverride.desc": "默认 256K；以 AGY_CLI_AUTO_COMPACT_OVERRIDE 传给受管 agy acp 进程。接受 token 数（如 700000）、K/M 简写（如 800K、0.5M）或百分比（如 80%）。",
+			"advanced.autoCompactOverride.invalid": "请输入正数：token 数（如 700000）、K/M 简写（如 800K、0.5M）或百分比（如 80%）。不能留空；默认值为 256K。",
 			"advanced.idleRecycleMs.label": "空闲回收时长（毫秒）",
 			"advanced.idleRecycleMs.desc": "默认 900000（15 分钟），范围 0–3600000；0 表示不回收。",
 			"advanced.cancelGraceMs.label": "取消宽限期（毫秒）",
@@ -3377,12 +3387,13 @@ window.__ModuleLoader__.load({
 				resumeSessions: value?.resumeSessions !== false,
 				showComposerQuota: value?.showComposerQuota !== false,
 				enableNativeImageGeneration: value?.enableNativeImageGeneration === true,
+				autoCompactOverride: typeof value?.autoCompactOverride === "string" ? value.autoCompactOverride : "256K",
 				idleRecycleMs: idleRaw,
 				cancelGraceMs: graceRaw
 			};
 		}
 		function sameAdvancedSettings(a, b) {
-			return a.proxyUrl.trim() === b.proxyUrl.trim() && a.agyCliPath.trim() === b.agyCliPath.trim() && a.resumeSessions === b.resumeSessions && a.showComposerQuota === b.showComposerQuota && a.enableNativeImageGeneration === b.enableNativeImageGeneration && a.idleRecycleMs.trim() === b.idleRecycleMs.trim() && a.cancelGraceMs.trim() === b.cancelGraceMs.trim();
+			return a.proxyUrl.trim() === b.proxyUrl.trim() && a.agyCliPath.trim() === b.agyCliPath.trim() && a.resumeSessions === b.resumeSessions && a.showComposerQuota === b.showComposerQuota && a.enableNativeImageGeneration === b.enableNativeImageGeneration && a.autoCompactOverride.trim() === b.autoCompactOverride.trim() && a.idleRecycleMs.trim() === b.idleRecycleMs.trim() && a.cancelGraceMs.trim() === b.cancelGraceMs.trim();
 		}
 		function parseBoundedInt(raw, min, max) {
 			const trimmed = raw.trim();
@@ -3391,9 +3402,19 @@ window.__ModuleLoader__.load({
 			if (!Number.isSafeInteger(num) || num < min || num > max) return void 0;
 			return num;
 		}
+		/** `AGY_CLI_AUTO_COMPACT_OVERRIDE` accepts a positive integer token count, K/M shorthand or a percentage. */
+		function isValidAutoCompactOverride(raw) {
+			const trimmed = raw.trim();
+			if (!trimmed) return false;
+			if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10) > 0;
+			const match = /^(\d+(?:\.\d+)?)([kKmM%])$/.exec(trimmed);
+			if (!match) return false;
+			return Number.parseFloat(match[1]) > 0;
+		}
 		function AdvancedTab({ draft, disabled, onChange, api, active, t }) {
 			const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 36e5) !== void 0;
 			const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 6e4) !== void 0;
+			const autoCompactValid = isValidAutoCompactOverride(draft.autoCompactOverride);
 			const [storage, setStorage] = react.default.useState(null);
 			const [storageBusy, setStorageBusy] = react.default.useState("idle");
 			const storageLoadedRef = react.default.useRef(false);
@@ -3546,6 +3567,29 @@ window.__ModuleLoader__.load({
 								})
 							})
 						]
+					}),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)(SettingsGroup, {
+						title: t("advanced.group.compaction"),
+						children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(SettingsRow, {
+							title: t("advanced.autoCompactOverride.label"),
+							description: t("advanced.autoCompactOverride.desc"),
+							note: !autoCompactValid ? t("advanced.autoCompactOverride.invalid") : void 0,
+							noteTone: "warn",
+							disabled,
+							controlWidth: "wide",
+							control: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(TextInput, {
+								type: "text",
+								"aria-label": t("advanced.autoCompactOverride.label"),
+								disabled,
+								placeholder: t("advanced.autoCompactOverride.placeholder"),
+								"aria-invalid": !autoCompactValid,
+								value: draft.autoCompactOverride,
+								onChange: (e) => onChange({
+									...draft,
+									autoCompactOverride: e.target.value
+								})
+							})
+						})
 					}),
 					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)(SettingsGroup, {
 						title: t("advanced.group.timeouts"),
@@ -4068,7 +4112,8 @@ window.__ModuleLoader__.load({
 			}, [applyHiddenModels]);
 			const idleParsed = parseBoundedInt(advDraft.idleRecycleMs, 0, 36e5);
 			const graceParsed = parseBoundedInt(advDraft.cancelGraceMs, 0, 6e4);
-			const advValid = idleParsed !== void 0 && graceParsed !== void 0;
+			const autoCompactValid = isValidAutoCompactOverride(advDraft.autoCompactOverride);
+			const advValid = idleParsed !== void 0 && graceParsed !== void 0 && autoCompactValid;
 			const advDirty = !sameAdvancedSettings(advDraft, advBaseline);
 			return {
 				models,
@@ -4116,6 +4161,11 @@ window.__ModuleLoader__.load({
 						path: ["enableNativeImageGeneration"],
 						value: advDraft.enableNativeImageGeneration
 					});
+					if (advDraft.autoCompactOverride.trim() !== advBaseline.autoCompactOverride.trim()) ops.push({
+						op: "set",
+						path: ["autoCompactOverride"],
+						value: advDraft.autoCompactOverride.trim()
+					});
 					if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) ops.push({
 						op: "set",
 						path: ["idleRecycleMs"],
@@ -4133,6 +4183,7 @@ window.__ModuleLoader__.load({
 						resumeSessions: advDraft.resumeSessions,
 						showComposerQuota: advDraft.showComposerQuota,
 						enableNativeImageGeneration: advDraft.enableNativeImageGeneration,
+						autoCompactOverride: advDraft.autoCompactOverride.trim(),
 						idleRecycleMs: String(idleParsed),
 						cancelGraceMs: String(graceParsed)
 					};

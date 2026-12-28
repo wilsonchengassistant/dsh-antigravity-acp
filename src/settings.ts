@@ -36,6 +36,8 @@ export interface AntigravityHostConfig {
   showComposerQuota?: boolean
   /** 允许模型调用 agy 内置 Nano Banana（`generate_image`）生图（默认关闭；开启后经 PreToolUse 严格校验路径边界，需 agy >= 1.5.27）。 */
   enableNativeImageGeneration?: boolean
+  /** 受管 `agy acp` 的自动压缩阈值（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）；默认 256K，接受 token 数、K/M 简写或百分比。 */
+  autoCompactOverride?: string
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -47,6 +49,7 @@ export const LIVE_SETTING_KEYS = [
   'idleRecycleMs',
   'showComposerQuota',
   'enableNativeImageGeneration',
+  'autoCompactOverride',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -95,6 +98,9 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get enableNativeImageGeneration() {
       return readSetting(config.enableNativeImageGeneration)
     },
+    get autoCompactOverride() {
+      return readSetting(config.autoCompactOverride)
+    },
   }
 }
 
@@ -131,4 +137,10 @@ export const Config = Schema.object({
     .default(false)
     .volatile()
     .description('允许模型调用 agy 内置 Nano Banana（generate_image）生图；关闭时完全剔除并拒绝（需 agy >= 1.5.27）'),
+  autoCompactOverride: Schema.string()
+    .default('256K')
+    .volatile()
+    .description(
+      '受管 agy acp 的自动压缩阈值（AGY_CLI_AUTO_COMPACT_OVERRIDE）；默认 256K，接受 token 数、K/M 简写或百分比',
+    ),
 })
